@@ -1,0 +1,6 @@
+HEADER APPLICATION "single" "Single Test" "V1.0" {
+    dostype   PRG
+    author    "ORDM"
+    info      "A GEOS program without records, for the client's tests."
+    date      24 02 29 23 59
+}

@@ -1,0 +1,45 @@
+[package]
+name = "or-dm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Manage a retro computer's disks from a PC, over USB, via One ROM."
+publish = false
+
+[dependencies]
+anstream = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+crc = "3"
+ctrlc = { version = "3", features = ["termination"] }
+onerom-cli = { version = "0.7.1", default-features = false }
+onerom-config = "0.7.2"
+onerom-gen = "0.10.1"
+rustyline = { version = "19", default-features = false }
+serialport = { version = "4.10", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bytes = "1"
+libc = "0.2"
+nfs3_server = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.19", default-features = false }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Storage_FileSystem"] }
+winfsp_wrs = "0.4"
+
+[package.metadata.deb]
+maintainer = "Piers Finlayson <piers@piers.rocks>"
+copyright = "Piers Finlayson"
+license-file = ["../LICENSE", "0"]
+extended-description = "Manage a retro computer's disks from a PC, over USB, via One ROM."
+depends = "$auto"
+recommends = "fuse3"
+section = "utils"
+priority = "optional"
+assets = [["target/release/or-dm", "usr/bin/", "755"]]

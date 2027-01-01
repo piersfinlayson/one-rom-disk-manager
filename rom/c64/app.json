@@ -1,0 +1,14 @@
+{
+    "id": "disk-manager/c64",
+    "kind": "rom",
+    "name": "C64 Disk Manager",
+    "description": "Reads and writes the disks in a Commodore 64's drives from a PC over USB. One 16KB image or two 8KB images.",
+    "machine": "c64",
+    "zip": "c64",
+    "build": "make",
+    "files": {
+        "c64_dm_image1.bin": {"variant": "image1"},
+        "c64_dm_image2.bin": {"variant": "image2"},
+        "c64_dm_combined.bin": {"variant": "combined"}
+    }
+}

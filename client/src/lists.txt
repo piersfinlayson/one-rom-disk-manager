@@ -1,0 +1,33 @@
+examples/amiga-sim/apple.rs	Disk II	1
+examples/amiga-sim/cbm.rs	1541	2
+examples/amiga-sim/cbm.rs	1571	2
+examples/amiga-sim/cbm.rs	1581	2
+examples/amiga-sim/cbm.rs	2031	1
+examples/amiga-sim/cbm.rs	2040	2
+examples/amiga-sim/cbm.rs	4040	1
+examples/amiga-sim/cbm.rs	8050	2
+examples/amiga-sim/cbm.rs	8250	2
+examples/amiga-sim/cbm.rs	D9060	2
+examples/amiga-sim/cbm.rs	D9090	2
+examples/amiga-sim/cli.rs	1541	1
+examples/amiga-sim/cli.rs	1571	1
+examples/amiga-sim/cli.rs	1581	1
+examples/amiga-sim/cli.rs	Amiga	2
+examples/amiga-sim/cli.rs	Apple IIe	1
+examples/amiga-sim/cli.rs	C64	2
+examples/amiga-sim/cli.rs	DF0	2
+examples/amiga-sim/cli.rs	VIC-20	1
+examples/amiga-sim/cli.rs	df0	2
+examples/amiga-sim/cli.rs	df1	2
+examples/amiga-sim/cli.rs	df2	2
+examples/amiga-sim/cli.rs	df3	2
+examples/amiga-sim/cli.rs	hd0	2
+examples/amiga-sim/cli.rs	hd1	2
+examples/amiga-sim/sim.rs	Amiga	5
+examples/amiga-sim/sim.rs	Apple II	1
+examples/amiga-sim/sim.rs	Apple IIc	1
+examples/amiga-sim/sim.rs	Apple IIe	1
+help: or-dm mount	.adf	1
+main.rs	.adf	2
+main.rs	Amiga	2
+winfsp.rs	Amiga	1

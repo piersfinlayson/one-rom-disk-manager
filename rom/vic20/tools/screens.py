@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Make the VIC-20's screens, packed, without what changes on them.
+
+screens.py <dm_config.s> <dm_defs.s> <home> <rest>
+
+  The first two have the versions About displays.  <home> and <rest> are written for ca65:
+  Home, and the other two screens, a macro in each file.  Each screen is its 506 characters and their colours,
+  packed by ../../6502/tools/pack.py.
+
+Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+"""
+
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "6502",
+                                "tools"))
+import pack                                         # noqa: E402
+
+COLS, ROWS = 22, 23
+WHITE, RED, GREEN, BLUE, YELLOW = 1, 2, 5, 6, 7
+SPACE, RULE = 0x20, 0x40
+
+# The characters with a quarter of a cell in each corner, by the bits of the quarters:
+# top left, top right, bottom left, bottom right.
+QUARTERS = (0x20, 0x7E, 0x7C, 0xE2, 0x7B, 0x61, 0xFF, 0xEC,
+            0x6C, 0x7F, 0xE1, 0xFB, 0x62, 0xFC, 0xFE, 0xA0)
+
+TABS = (("Home", 0), ("Drives", 6), ("About", 14))
+
+# The title's letters, a dot to a quarter of a cell.
+LETTERS = {
+    "O": ("01110", "11011", "11011", "11011", "11011", "01110"),
+    "n": ("00000", "00000", "11110", "11011", "11011", "11011"),
+    "e": ("00000", "00000", "01110", "11011", "11100", "01111"),
+    "R": ("11110", "11011", "11011", "11110", "11110", "11011"),
+    "M": ("1100011", "1110111", "1111111", "1101011", "1100011", "1100011"),
+    " ": ("00",) * 6,
+}
+
+
+class Screen:
+    def __init__(self, tab):
+        self.codes = [SPACE] * (COLS * ROWS)
+        self.colours = [None] * (COLS * ROWS)       # None is any colour
+        for name, x in TABS:
+            self.text(0, x, name, YELLOW if name == tab else WHITE)
+        self.rule(1)
+        x = dict(TABS)[tab]
+        self.rule(1, x, x + len(tab), YELLOW)
+        self.rule(18)
+        self.rule(21)
+
+    def put(self, row, col, code, colour):
+        self.codes[row * COLS + col] = code
+        self.colours[row * COLS + col] = colour
+
+    def text(self, row, col, text, colour):
+        if col + len(text) > COLS:
+            sys.exit("screens.py: %r is too long" % text)
+        for i, c in enumerate(text):
+            code = ord(c) - 96 if "a" <= c <= "z" else ord(c)
+            self.put(row, col + i, code, colour if c != " " else None)
+
+    def rule(self, row, first=0, end=COLS, colour=BLUE):
+        for col in range(first, end):
+            self.put(row, col, RULE, colour)
+
+    def title(self, row, col, text, colour):
+        """Starts half way down its first row."""
+        lines = ["".join(LETTERS[c][i] + "0" for c in text) for i in range(6)]
+        width = (len(lines[0]) + 1) // 2
+        lines = [line.ljust(width * 2, "0") for line in [""] + lines + [""]]
+        for r in range(4):
+            for c in range(width):
+                bits = sum(int(lines[2 * r + dy][2 * c + dx]) << (2 * dy + dx)
+                           for dy in range(2) for dx in range(2))
+                if bits:
+                    self.put(row + r, col + c, QUARTERS[bits], colour)
+
+    def packed(self):
+        """The characters and the colours.  A cell of any colour has the one before it."""
+        colours, last = [], WHITE
+        for colour in self.colours:
+            last = last if colour is None else colour
+            colours.append(last)
+        return pack.pack(bytes(self.codes)), pack.pack(bytes(colours))
+
+
+def home():
+    s = Screen("Home")
+    s.title(6, 1, "One ROM", YELLOW)
+    s.text(10, 5, "Disk Manager", YELLOW)
+    s.text(16, 3, "onerom.org/u/dm", WHITE)
+    s.text(17, 1, "(c) 2026 piers.rocks", WHITE)
+    return s
+
+
+def drives():
+    s = Screen("Drives")
+    for i in range(4):
+        s.text(2 + i, 0, str(8 + i), WHITE)
+    s.rule(6)
+    s.text(7, 0, "Floppy disk map:", YELLOW)
+    s.rule(13)
+    s.text(14, 0, "Activity since reset:", YELLOW)
+    for i, label in enumerate(("Read", "Written", "Errors")):
+        s.text(15 + i, 0, label, WHITE)
+    for i in range(2):                              # until a module has counted them
+        s.text(15 + i, 16, "0 KB", WHITE)
+    return s
+
+
+def about(version, protocol):
+    s = Screen("About")
+    row = 2
+    for heading, items in (
+            ("VIC-20:", (("Video", ""), ("Expansion", ""), ("Image", "8 KB"))),
+            ("Versions:", (("Disk Manager ROM", version), ("Protocol", protocol),
+                           ("One ROM firmware", ""), ("RBCP", ""))),
+            ("Errors since reset:", (("Bad frames", ""), ("RBCP resets", "")))):
+        s.text(row, 0, heading, YELLOW)
+        for label, value in items:
+            row += 1
+            s.text(row, 0, label, WHITE)
+            s.text(row, 17, value, WHITE)
+        s.rule(row + 1)
+        row += 2
+    s.text(row, 0, "onerom.org/u/dm", WHITE)
+    return s
+
+
+def write(path, macro, screens):
+    out = ["; Generated by tools/screens.py.  Edit the generator and run it again, not this file.",
+           "", ".macro " + macro]
+    for name, screen in screens:
+        for kind, data in zip(("codes", "colours"), screen.packed()):
+            out += ["", "%s_%s:" % (name, kind)]
+            out += ["    .byte " + ", ".join("$%02X" % b for b in data[i:i + 16])
+                    for i in range(0, len(data), 16)]
+    out += [".endmacro"]
+    with open(path, "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def main(config, defs, home_path, rest_path):
+    version = re.search(r'\.define\s+APP_VERSION\s+"([^"]+)"', open(config).read())[1]
+    text = open(defs).read()
+    protocol = ".".join(re.search(r"^%s\s*=\s*(\d+)" % n, text, re.M)[1]
+                        for n in ("DM_MAJOR", "DM_MINOR"))
+    write(home_path, "HOME_SCREEN", [("home", home())])
+    rest = [("drives", drives()), ("about", about(version, protocol))]
+    write(rest_path, "REST_SCREENS", rest)
+    with open(home_path, "a") as f:                 # image 1 reads them from image 2
+        f.write("REST_ABOUT = %d\n" % sum(map(len, rest[0][1].packed())))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 5:
+        sys.exit("usage: screens.py <dm_config.s> <dm_defs.s> <home> <rest>")
+    main(*sys.argv[1:])

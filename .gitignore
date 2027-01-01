@@ -1,0 +1,12 @@
+build
+__pycache__
+a.out
+.DS_Store
+# The RBCP repo, which the build clones
+/rbcp/
+# Working documents
+/WORKING.md
+/PLAN.md
+/CLAUDE.local.md
+TEXT-REVIEW.md
+HARDWARE-TEST.md

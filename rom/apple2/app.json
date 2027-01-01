@@ -1,0 +1,22 @@
+{
+    "id": "disk-manager/apple2",
+    "kind": "rom",
+    "name": "Apple II Disk Manager",
+    "description": "Reads and writes the disks in an Apple II's, II+'s, IIe's or IIc's drives from a PC over USB. Two 8KB images for a IIe, one 16KB image for a IIe with a keypad or a IIc, and eight 2KB images for a II or II+.",
+    "machine": "apple2",
+    "zip": "apple2",
+    "build": "make",
+    "files": {
+        "apple2e_dm_image1.bin": {"variant": "iie-image1"},
+        "apple2e_dm_image2.bin": {"variant": "iie-image2"},
+        "apple2_dm_combined.bin": {"variant": "16k"},
+        "apple2_dm_image1.bin": {"variant": "ii-image1"},
+        "apple2_dm_image2.bin": {"variant": "ii-image2"},
+        "apple2_dm_image3.bin": {"variant": "ii-image3"},
+        "apple2_dm_image4.bin": {"variant": "ii-image4"},
+        "apple2_dm_image5.bin": {"variant": "ii-image5"},
+        "apple2_dm_image6.bin": {"variant": "ii-image6"},
+        "apple2_dm_image7.bin": {"variant": "ii-image7"},
+        "apple2_dm_image8.bin": {"variant": "ii-image8"}
+    }
+}

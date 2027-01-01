@@ -1,0 +1,11 @@
+HEADER APPLICATION "Records Test" "Records Test" "V1.0" {
+    author    "ORDM"
+    info      "A GEOS program of records, for the client's tests."
+    date      88 08 19 13 35
+    structure VLIR
+}
+
+MEMORY {
+    overlaysize 0x1000
+    overlaynums 0 1 3
+}

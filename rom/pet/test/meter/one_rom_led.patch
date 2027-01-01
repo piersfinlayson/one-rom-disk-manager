@@ -1,0 +1,27 @@
+--- a/one_rom.lua
++++ b/one_rom.lua
+@@ -110,9 +110,10 @@
+ 
+ local ARGS = {
+   [0x00] = { [0x00] = 0, [0x01] = 9, [0x02] = 0, [0x04] = 1, [0x06] = 9 },
+-  [0x01] = { [0x00] = 0, [0x03] = 0, [0x05] = 0, [0x06] = 0, [0x07] = 5, [0x08] = 0, [0x09] = 0 },
++  [0x01] = { [0x00] = 0, [0x03] = 0, [0x04] = 0, [0x05] = 0, [0x06] = 0, [0x07] = 5, [0x08] = 0, [0x09] = 0 },
+   [0x02] = { [0x00] = 5, [0x01] = 1, [0x02] = 2 },
+   [0x04] = { [0x00] = 0, [0x01] = 1, [0x02] = 6, [0x03] = 2 },
++  [0x06] = { [0x01] = 1, [0x02] = 2 },
+   [0xAA] = { [0xAA] = 0 },
+ }
+ 
+@@ -187,6 +188,12 @@
+     if not s or not s.image or from + n > #s.image or n + 8 > bch_size then answer(false) return end
+     for i = 0, n - 1 do data(i, s.written[from + i] or s.image:byte(from + i + 1)) end
+     answer(true)
++  elseif g == 0x06 then                         -- GET_LED_INFO and GET_LED_MODE_INFO
++    for i = 0, 15 do data(i, 0) end
++    answer(true)
++  elseif g == 0x01 and c == 0x04 then           -- GET_DEVICE_TYPE
++    for i = 1, 8 do data(i - 1, ("One ROM\0"):byte(i)) end
++    answer(true)
+   elseif g == 0x01 and c == 0x05 then           -- GET_DEVICE_VERSION
+     for i = 1, #dev.firmware do data(i - 1, dev.firmware:byte(i)) end
+     data(#dev.firmware, 0)

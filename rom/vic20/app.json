@@ -1,0 +1,14 @@
+{
+    "id": "disk-manager/vic20",
+    "kind": "rom",
+    "name": "VIC-20 Disk Manager",
+    "description": "Reads and writes the disks in a Commodore VIC-20's drives from a PC over USB. PAL and NTSC. Two 8KB images.",
+    "machine": "vic20",
+    "zip": "vic20",
+    "build": "make",
+    "files": {
+        "vic20_dm_image1.bin": {"variant": "image1"},
+        "vic20_dm_image2.bin": {"variant": "image2"},
+        "vic20_dm_image2_x1.bin": {"variant": "image2-x1"}
+    }
+}

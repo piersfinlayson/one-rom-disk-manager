@@ -1,0 +1,43 @@
+Directory "DF1:" on Thursday 24-Dec-26
+zz Last                        5 ----rwed 06-Jul-94 12:39:13
+empty                      empty ----rwed 06-Jul-94 12:39:13
+one                            1 ----rwed 06-Jul-94 12:39:13
+Block                        512 ----rwed 06-Jul-94 12:39:13
+Blocks                     40000 ----rwed 06-Jul-94 12:39:13
+large                     300000 ----rwed 06-Jul-94 12:39:13
+Name of 30 characters, or more       5 ----rwed 06-Jul-94 12:39:13
+Name of 24 characters...       5 ----rwed 06-Jul-94 12:39:13
+Name of 25 characters....       5 ----rwed 06-Jul-94 12:39:13
+All bits                       5 hsparwed 06-Jul-94 12:39:13
+No bits                        5 -------- 06-Jul-94 12:39:13
+Read only                      5 ----r-e- 06-Jul-94 12:39:13
+Comment                        5 ----rwed 06-Jul-94 12:39:13
+: A comment
+Long comment                   5 ----rwed 06-Jul-94 12:39:13
+: 0123456789012345678901234567890123456789012345678901234567890123456789012345678
+Äpfel                          5 ----rwed 06-Jul-94 12:39:13
+: über
+Days -2                        5 ----rwed Future    08:55:03
+Days -1                        5 ----rwed Tomorrow  08:55:03
+Days 0                         5 ----rwed Today     08:55:03
+Days 1                         5 ----rwed Yesterday 08:55:03
+Days 2                         5 ----rwed Tuesday   08:55:03
+Days 3                         5 ----rwed Monday    08:55:03
+Days 4                         5 ----rwed Sunday    08:55:03
+Days 5                         5 ----rwed Saturday  08:55:03
+Days 6                         5 ----rwed Friday    08:55:03
+Days 7                         5 ----rwed Thursday  08:55:03
+Days 8                         5 ----rwed 16-Dec-26 08:55:03
+Days 9                         5 ----rwed 15-Dec-26 08:55:03
+Later today                    5 ----rwed Today     21:00:00
+Epoch                          5 ----rwed 01-Jan-78 00:00:00
+Y99                            5 ----rwed 31-Dec-99 00:00:00
+Y00                            5 ----rwed 01-Jan-00 00:00:00
+Y45                            5 ----rwed Future    00:00:00
+Y78                            5 ----rwed Future    00:00:00
+Y80                            5 ----rwed Future    00:00:00
+Dir                          Dir ----rwed 06-Jul-94 12:39:13
+: A directory
+Empty dir                    Dir ----rwed 06-Jul-94 12:39:13
+: A directory
+34 files - 2 directories - 736 blocks used

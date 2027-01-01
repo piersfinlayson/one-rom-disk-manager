@@ -1,0 +1,13 @@
+{
+    "id": "disk-manager/amiga",
+    "kind": "rom",
+    "name": "Amiga Disk Manager",
+    "description": "Reads and writes an Amiga's disks from a PC over USB. 256KB and 512KB images.",
+    "machine": "amiga",
+    "zip": "amiga",
+    "build": "make images",
+    "files": {
+        "amiga_dm_256k.bin": {"variant": "256k"},
+        "amiga_dm_512k.bin": {"variant": "512k"}
+    }
+}
