@@ -387,6 +387,14 @@ pub trait Filesystem {
     /// The files in a directory, in the order the disk's own system lists them.
     fn list(&mut self, dir: &[&str]) -> io::Result<Vec<Entry>>;
 
+    /// For `rm`: while `on`, a directory's chain that loops is ended where it comes round, so that
+    /// the directory can be deleted. A reader stops there, so nothing is lost.
+    fn end_loops(&mut self, on: bool);
+
+    /// A number that is the same for two paths only when they are one directory. A damaged
+    /// disk can have a directory inside itself.
+    fn directory_id(&mut self, dir: &[&str]) -> io::Result<u32>;
+
     /// The lines the disk's own system displays for a directory, or for some of its files.
     /// `typed` is the path as it was typed, and `today` the date of the machine it is on.
     fn listing(&mut self, dir: &[&str], only: Only, typed: &str, today: NaiveDate) -> io::Result<Vec<String>>;

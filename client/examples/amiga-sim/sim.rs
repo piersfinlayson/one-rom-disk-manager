@@ -10,8 +10,9 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(test))]
+use std::{thread, time::Instant};
 
 use crc::{CRC_16_IBM_3740, CRC_32_ISO_HDLC, Crc};
 
@@ -23,8 +24,14 @@ pub mod cbm;
 #[path = "apple.rs"]
 pub mod apple;
 
+#[cfg(test)]
+#[path = "clock.rs"]
+pub mod clock;
+
 use apple::{Blocks, DiskIIs};
 use cbm::Cbm;
+#[cfg(test)]
+use clock::{Instant, thread};
 
 const HCRC: Crc<u16> = Crc::<u16>::new(&CRC_16_IBM_3740);
 const PCRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);

@@ -53,8 +53,8 @@ CONFIG_MODULE_ZP        = $58
 CONFIG_MODULE_ZP_SIZE   = $18
 CONFIG_MODULE_CALL_ZP   = $50
 CONFIG_MODULE_LOAD_ZP   = CONFIG_IMAGE2_ZP_BASE
-; Two bytes each in what only suspend mode uses, after susp_next.  See dm_suspend.s
-WAIT_AT                 = $B7           ; see dm_drives.s
+WAIT_AT                 = $56           ; see ../cbm-8bit/dm_drives.s.  Two bytes
+; Two bytes in what only suspend mode uses, after susp_next.  See dm_suspend.s
 CONFIG_MODULE_VECTOR    = $B9           ; see dm_module.s
 CONFIG_MODULE_SLOT_PAGE = $F2           ; from a RAM slot
 CONFIG_MODULE_SLOT_PAGES = $0D

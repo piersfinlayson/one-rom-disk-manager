@@ -110,8 +110,13 @@ local function take_frame()
   end
 end
 
-local count = 0
+-- A response that isn't complete is dropped when no byte has arrived for a second.  or-dm drops one that isn't
+-- complete within T_PAYLOAD.  The computer was reset while it sent it.
+local T_DROP = 1
+local count, last = 0, 0
 function M.byte(b)
+  if now() - last > T_DROP then buffer, count = {}, 0 end
+  last = now()
   buffer[#buffer + 1] = string.char(b)
   count = count + 1
   if count % 4 ~= 0 then return end     -- every frame is a multiple of 4

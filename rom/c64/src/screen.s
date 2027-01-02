@@ -627,6 +627,8 @@ scr_space:
     beq @key
     ldx #0
 @key:
+    lda #KEY_COLUMN             ; for KEY_LOOK
+    sta CIA1_PRA
     txa
     rts
 

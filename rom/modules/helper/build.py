@@ -38,7 +38,7 @@ D['READ_BYTES'] = len(part)
 def seal(name, b, fives=None): n = len(b); b += bytes((fives * 5 if fives else n + -n % 5) - n); b += crc(b); open(out + '/' + name, 'wb').write(b); return n
 sy = {l.split()[2][1:]: int(l.split()[1], 16) for l in open(out + '/drive.lab')}
 g = sy['__CORE_G_LOAD__'] - 0x600 + 0x300; assert core[g:g + sy['__CORE_G_SIZE__']] and sy['__CORE_G_SIZE__'] % 5 == 0; seal('where', bytes(core[g:g + sy['__CORE_G_SIZE__']]))
-w = open(out + '/drive.write', 'rb').read(); seal('write_1', w[:180]); print('write', 180 + seal('write_2', w[180:]), 'of 350, check', seal('check', open(out + '/drive.check', 'rb').read(), 40), 'of 200, where', sy['__CORE_G_SIZE__'])
+w = open(out + '/drive.write', 'rb').read(); seal('write_1', w[:180]); print('write', 180 + seal('write_2', w[180:]), 'of 350, check', seal('check', open(out + '/drive.check', 'rb').read(), 44), 'of 220, where', sy['__CORE_G_SIZE__'])
 D.update(WHERE_BYTES=os.path.getsize(out + '/where'), WRITE_1_BYTES=os.path.getsize(out + '/write_1'), WRITE_2_BYTES=os.path.getsize(out + '/write_2'))
 assert 13 not in (D['SUM_1541'] >> 8, D['SUM_1571'] >> 8), 'the DOS takes a carriage return off the end of a command'
 # The computer's
@@ -48,9 +48,9 @@ if machine == 'vic20':
     V = (A + 0xD88, 0x78); S = [('COMMON', 'MODULE'), ('READING', 'READPT'), ('WRITING', 'WRITEPT'), ('SETUP_W', 'SETUPW'), ('DRIVE_W', 'DRIVEPW'), ('SETUP_R', 'SETUPR'), ('LOADING', 'LOADPT'), ('LOADED', 'LOADPT'), ('DRIVE_R', 'DRIVEPR'), ('EVENTS', 'EVENTPT')]
     P = ['READPT', 'WRITEPT', 'SETUPR', 'DRIVEPR', 'EVENTPT', 'LOADPT', 'SETUPW', 'DRIVEPW']; total = 28
 else:
-    M = [('MODULE', A, 0x1400), ('READPT', A + 0x1400, 0x900), ('WRITEPT', A + 0x1400, 0x900)]; V = None
-    S = [('COMMON', 'MODULE'), ('EVENTS', 'MODULE'), ('LOADING', 'MODULE'), ('VARS', 'MODULE'), ('LOADED', 'MODULE'), ('READING', 'READPT'), ('SETUP_R', 'READPT'), ('DRIVE_R', 'READPT'), ('WRITING', 'WRITEPT'), ('SETUP_W', 'WRITEPT'), ('DRIVE_W', 'WRITEPT')]
-    P = ['READPT', 'WRITEPT']; total = 0x1D
+    M = [('MODULE', A, 0xC00), ('READPT', A + 0xC00, 0x900), ('WRITEPT', A + 0xC00, 0x900), ('LOADPT', A + 0xC00, 0x900)]; V = None
+    S = [('COMMON', 'MODULE'), ('EVENTS', 'MODULE'), ('VARS', 'MODULE'), ('READING', 'READPT'), ('SETUP_R', 'READPT'), ('DRIVE_R', 'READPT'), ('WRITING', 'WRITEPT'), ('SETUP_W', 'WRITEPT'), ('DRIVE_W', 'WRITEPT'), ('LOADING', 'LOADPT'), ('LOADED', 'LOADPT')]
+    P = ['READPT', 'WRITEPT', 'LOADPT']; total = 0x15
 with open(out + '/module.cfg', 'w') as f:
     f.write('MEMORY {\n' + (' VARS: start = $%04X, size = $%04X, type = rw, file = "";\n' % V if V else ''))
     for n, a, z in M: f.write(' %s: start = $%04X, size = $%04X, type = rw, file = "%%O.%s";\n' % (n, a, z, n))

@@ -13,6 +13,7 @@ use crate::codes::{COPY_TRACK, DRIVE_COMMAND, FORMAT_TRACK, NO_DATA};
 use crate::disk::Disk;
 use crate::files::{self, Progress, floppy_name};
 #[cfg(test)]
+#[cfg(all(test, unix))]
 pub use crate::fs::options::Fs;
 use crate::fs::{self, Medium, Place};
 use crate::fs::cbm;

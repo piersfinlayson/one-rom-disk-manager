@@ -67,12 +67,15 @@ VAR_IMPORT dm_done
 .import dos_send_const
 .import dos_command
 .ifndef CONFIG_CBM_IEEE488
+.import fill_listeners
+.import listen_command
 .import head_find
 .import memory_byte
 .import memory_read
 .import memory_set
 .import same_sum
 .export is_1541
+.export drv_unfinished
 .export drive_reset_now
 .exportzp DRV_TWO_SIDED
 .exportzp DRV_KNOCKED
@@ -157,7 +160,6 @@ VAR_EXPORT command_length
 
 ; Seconds before a drive has stopped answering.  A 1541 takes up to 15 seconds with a bad sector.
 WAIT_LIMIT          = 30
-RELEASE_LIMIT       = 5         ; and for drv_release.  The client waits 10
 IDLE_LIMIT          = 1         ; and without a session
 T_IDLE_EVENT        = DM_TICKS 1000     ; and for all that a screen's UPDATE does on the bus.  See idle_over
 DETECT_LIMIT        = 10        ; and for each dos_find in drv_detect
@@ -208,6 +210,7 @@ reply_room:     .res 1          ; the most bytes dos_reply stores, 0 for 256
 ; ---------------------------------------------------------------------------
 
 drv_flags:      .res DOS_DEVICE_LAST + 1    ; for each address on the bus
+wait_new:       .res 1          ; not 0 until the time of wait_for has started
 request_pages:  .res 1          ; the data of a READ
 media_seen:     .res DOS_DEVICE_LAST / 8        ; a bit for each address from 8 on.  See media_note
 rs_done:        .res BITMAP_SIZE    ; the indexes done, and those that aren't in the set
@@ -258,6 +261,53 @@ drv_detect:
     rts
 
 .assert BUS_ERR_ABSENT < BUS_ERR_TIMEOUT, error, "drv_detect compares them"
+
+.ifndef CONFIG_CBM_IEEE488
+; ---------------------------------------------------------------------------
+; drv_unfinished
+; Ends a command that the computer was sending to a drive when it last stopped.  The drive keeps what
+; it had, and adds the next command to it.  Called once, when the ROM starts.
+; UI+ is the next command.  It turns off the light that flashes for an error, and only sends, because a C64
+; receives with its screen off.
+; Clobbers: A, X, Y
+; ---------------------------------------------------------------------------
+
+drv_unfinished:
+    lda #DETECT_LIMIT
+    jsr wait_for
+    lda #0
+    jsr @each                   ; they all listen, so the filling is sent once
+    jsr fill_listeners
+    lda #1
+@each:
+    sta DOS_TMP
+    ldx #DOS_DEVICE_FIRST
+@drive:
+    lda drv_flags, x
+    bpl @next
+    stx DOS_DEVICE
+    lda DOS_TMP
+    pha
+    bne @light
+    jsr listen_command
+    jmp @sent
+@light:
+    lda #<cmd_slow
+    ldx #>cmd_slow
+    ldy #cmd_slow_len
+    jsr dos_send_const
+@sent:
+    pla
+    sta DOS_TMP
+    ldx DOS_DEVICE
+@next:
+    inx
+    cpx #DOS_DEVICE_LAST + 1
+    bne @drive
+    rts
+
+.assert DRV_PRESENT = $80, error, "drv_unfinished expects bit 7"
+.endif
 
 ; ---------------------------------------------------------------------------
 ; drv_identify
@@ -386,14 +436,12 @@ prepare:
 ; drv_release
 ; Sets every drive to the speed it starts at, because a C64's own kernal can't
 ; receive at the faster one.  A drive that fails is ignored, but one that doesn't answer in
-; time ends it.
+; time ends it.  It has what stop_all left of its time.
 ; Clobbers: A, X, Y
 ; ---------------------------------------------------------------------------
 
 drv_release:
     PLAT_BUSY
-    lda #RELEASE_LIMIT          ; for them all
-    jsr wait_for
     ldx #DOS_DEVICE_FIRST
 @drive:
     stx DOS_DEVICE
@@ -459,9 +507,10 @@ keep_flags:
 ; ---------------------------------------------------------------------------
 ; wait_start, wait_for, bus_waiting, poll
 ; wait_start allows WAIT_LIMIT for the drive operation about to start, and wait_for the seconds in A.
+; During SUSPEND wait_start does nothing.
 ; While no session is open a client has to have an answer within 3 seconds, so an operation then has less.
 ; poll sends PROGRESS when it's due.  bus_waiting is poll, and the bus routines call it.
-; Returns: poll, carry set once the time has run out
+; Returns: poll, carry set once the time has run out, until wait_start or wait_for is called again
 ; Clobbers: wait_start and wait_for, A.  poll, A, X, Y
 ;
 ; A module can use the bus many times in UPDATE, and each wait can be under a second.  So that has a
@@ -471,43 +520,66 @@ keep_flags:
 
 wait_start:
     lda dm_hdr + F_TYPE
+    cmp #REQ_SUSPEND            ; stop_all's limit is for all of it
+    beq wait_same
     cmp #TYPE_NONE              ; screen_update's
     lda #WAIT_LIMIT
     bcc wait_for
     lda #IDLE_LIMIT
 wait_for:
     sta wait_left
+    sta wait_new                ; the clock takes a VIC-20 as long as several bytes, so time_left reads it
     lda #0
     sta wait_left + 1
+wait_same:
     rts
 
 bus_waiting:
 poll:
+    KEY_LOOK
+    jsr time_left
+    bcs @out
+    jsr dm_progress
+    clc
+@out:
+    rts
+
+; time_left — counts the seconds that have passed.  Returns carry set once there are none left.  Clobbers A, X, Y.
+time_left:
     jsr idle_over
     bcs @out
-    ldy #WAIT_AT                ; the last second that was counted
+@count:
+    lda wait_left
+    ora wait_left + 1
+    sec
+    beq @out
+    ldy #WAIT_AT                ; the end of the last second that was counted
+    lda wait_new
+    bne @start
     jsr dm_since
     cpx #0
     bne @second
     cmp #T_SECOND
-    bcc @progress
+    bcc @out
 @second:
-    jsr dm_now
+    lda WAIT_AT
+    clc
+    adc #T_SECOND
+    sta WAIT_AT
+    bcc @same
+    inc WAIT_AT + 1
+@same:
     lda wait_left
     bne @low
     dec wait_left + 1
 @low:
     dec wait_left
-    lda wait_left
-    ora wait_left + 1
-    beq @over
-@progress:
-    jsr dm_progress
+    jmp @count
+@start:
+    lda #0
+    sta wait_new
+    jsr dm_now
     clc
-    rts
-@over:
-    inc wait_left               ; a routine called after this gets one second
-    sec
 @out:
     rts
 
@@ -519,7 +591,7 @@ bus_start:
     pha
     tya
     pha
-    jsr idle_over
+    jsr time_left
     pla
     tay
     pla
@@ -729,6 +801,9 @@ run_sectors:
     pha
     ldy #DRV_AT_USED
     jsr dm_now
+.ifndef CONFIG_CBM_IEEE488
+    jsr end_holds
+.endif
     pla
     plp
     bcc @done
@@ -807,7 +882,6 @@ own_sectors:
     sta DOS_BUF_PTR + 1
 @one_buffer:
 
-    jsr wait_start
     jsr sector_op
     bcs @error
     ldx rs_op
@@ -820,6 +894,7 @@ own_sectors:
 @counted:
     jsr count_done
     beq @finished
+    jsr wait_start              ; each sector has all of the time, and the first has what is left
     lda rs_index
     clc
     adc rs_step
@@ -1274,6 +1349,27 @@ see_power:
 @out:
     rts
 
+; end_holds — while a drive's DOS is used, a module has its other drives leave the bus alone.  This ends
+; that, with a LIST whose block is at page 0.  Keeps A, X and P.  Clobbers Y.
+end_holds:
+    php
+    pha
+    txa
+    pha
+    lda api_x
+    pha
+    lda #0
+    sta api_x
+    lda #DRIVE_LIST
+    jsr ask_drives
+    pla
+    sta api_x
+    pla
+    tax
+    pla
+    plp
+    rts
+
 ; as_new — nothing that was done to DOS_DEVICE counts.  Clobbers A, X, Y.
 as_new:
     jsr unset
@@ -1394,6 +1490,9 @@ drive_command:
 @dos:
     lda api_y
     sta DOS_DEVICE
+    jsr time_left               ; a module can have waited for the drive until it ran out
+    lda #BUS_ERR_TIMEOUT
+    bcs @failed
 .ifdef CONFIG_CBM_IEEE488
     lda running                 ; the module uses this for its own commands
     bne @its_own
@@ -1403,10 +1502,15 @@ drive_command:
 .endif
 .ifndef CONFIG_CBM_IEEE488
     jsr still
+    bcc @still
+    cmp #BUS_ERR_TIMEOUT
+    beq @failed
+@still:
 .else
     jsr keep_still
     bcs @failed
 .endif
+    jsr wait_start              ; for command_start, which has the seconds
     REMOTE command_start        ; it can close the sector buffer
     lda command_length
     jsr dos_command
@@ -1502,8 +1606,19 @@ req_drive_command:
     lda #<(dm_buf - CB_DRIVE)
     ldx #>(dm_buf - CB_DRIVE)
     jsr drive_command
+.ifndef CONFIG_CBM_IEEE488
+    jsr end_holds
+.endif
     bcs @failed
-    jmp request_ok              ; command_end has set dm_len
+    lda dm_buf + 1              ; REPLY_LEN, which a module can have set, to a multiple of 4
+    clc
+    adc #C_REPLY + 3
+    and #$FC
+    sta dm_len
+    lda dm_buf
+    adc #0
+    sta dm_len + 1
+    jmp request_ok
 @failed:
     jmp failed_none_done
 @out:

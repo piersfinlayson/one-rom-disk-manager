@@ -31,18 +31,15 @@ CMD_SRCS  = $(addprefix $(S)/,slot_poke.s slot_poke_knock.s exit_cmd_resp_ack.s 
             get_served_slot_info.s get_pipe_capability.s get_pipe_info.s pipe_read.s pipe_write.s)
 RBCP_SRCS = $(RBCP_6502)/rbcp/rbcp_core.s $(filter-out $(addprefix %/,get_pipe_capability.s get_pipe_info.s pipe_read.s pipe_write.s),$(wildcard $(RBCP_6502)/rbcp/cmd/*.s)) $(CMD_SRCS)
 
-DEPS      = rbcp_config.s dm_config.s cbm_config.s src/plat_defs.s src/screen_defs.s \
-            $(addprefix ../6502/,dm_defs.s vars.s dm_caps.s dm_module_info.s dm_request.s dm_set_bits.s dm_transfer_check.s dm_run_start.s dm_elapsed.s dm_progress_send.s dm_hello.s dm_module_defs.s dm_module_load.s \
-            dm_other_slot.s dm_suspend_check.s dm_suspend_defs.s) $(addprefix ../cbm-8bit/,dm_drive_list.s dm_drive_failed.s dm_drives_defs.s dm_transfer.s dm_request_check.s) \
-            ../cbm-8bit/dos_defs.s ../cbm-8bit/bus_defs.s \
-            ../cbm-8bit/drv_defs.s ../cbm-8bit/pet/ieee488_pins.s ../6502/unpack.s $(S)/rbcp_segment.s
+# Prerequisites of every object.  ca65 writes the files that a source includes to a .d beside the object.
+DEPS      = Makefile $(S)/rbcp_segment.s
 
 # The segments of the shared files' image 2 are the requests' here, and the drives' in
 # dm_drives.s.
 REQUESTS  = sed -e 's/"IMG2CODE"/"REQ_CODE"/' -e 's/"IMG2DATA"/"REQ_DATA"/' -e 's/DM_SERVED_CODE$$/"REQ_CODE"/' \
             -e 's/DM_ENTRY_CODE$$/"REQ_CODE"/'
 
-.PHONY: all
+.PHONY: all clean
 
 .DELETE_ON_ERROR:
 
@@ -79,7 +76,7 @@ define OBJECT_RULE
 
 $(BUILD)/$(1)/$(notdir $(2:.s=.o)): $(2) $(DEPS)
 	@mkdir -p $$(dir $$@)
-	$(AS) --cpu 6502 $(INCLUDES) -D SOCKET=$(SOCKET_$(1)) $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 $(INCLUDES) -D SOCKET=$(SOCKET_$(1)) $$< -o $$@
 
 endef
 
@@ -106,8 +103,8 @@ $(BUILD)/$(1)/dm_main.bin: $(BUILD)/$(1)/dm_ram.bin tools/images.py
 $(BUILD)/$(1)/dm_packed.bin: $(BUILD)/$(1)/dm_main.bin
 	python3 -B ../6502/tools/pack.py $$@ $$<
 
-$(BUILD)/$(1)/boot.o: src/boot.s src/hardware.s src/images.s $(BUILD)/$(1)/dm_packed.bin $(DEPS)
-	$(AS) --cpu 6502 $(INCLUDES) -D SOCKET=$(SOCKET_$(1)) -I $(BUILD)/$(1) --bin-include-dir $(BUILD)/$(1) $$< -o $$@
+$(BUILD)/$(1)/boot.o: src/boot.s $(BUILD)/$(1)/dm_packed.bin $(DEPS)
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 $(INCLUDES) -D SOCKET=$(SOCKET_$(1)) -I $(BUILD)/$(1) --bin-include-dir $(BUILD)/$(1) $$< -o $$@
 
 $(BUILD)/pet_dm_$(1)_image1.bin: $(BUILD)/$(1)/boot.o pet_dm_$(1).cfg
 	$(LD) -C pet_dm_$(1).cfg $$< -o $$@ -m $(BUILD)/$(1)/map_rom.txt
@@ -118,3 +115,8 @@ $(BUILD)/pet_dm_$(1)_image1.bin: $(BUILD)/$(1)/boot.o pet_dm_$(1).cfg
 endef
 
 $(foreach s,$(SOCKETS),$(eval $(call IMAGE_RULES,$(s))))
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

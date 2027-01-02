@@ -7,9 +7,11 @@ FILES = ('common', 'read_c', 'write_c', 'events', 'loading')
 ALL, R, W = 'READ WRITE FORMAT TEST COPY', 'READ WRITE COPY', 'WRITE COPY'     # a write that finds no header is followed by a read
 AT = {'vic20': [('CODE', 0, ['COMMON'], ''), ('PART1', 8, ['READING'], R), ('PART2', 8, ['WRITING'], W), ('PART3', 0xC, ['SETUP_R'], R), ('PART4', 0xE, ['DRIVE_R'], R),
                 ('PART5', 0x17, ['EVENTS'], ALL), ('PART6', 0xE, ['LOADING', 'LOADED'], ALL), ('PART7', 0xE, ['SETUP_W'], W), ('PART8', 0xE, ['DRIVE_W'], W)],
-      'c64': [('CODE', 0, ['COMMON', 'EVENTS', 'LOADING', 'VARS', 'LOADED'], ''), ('PART1', 0x14, ['READING', 'SETUP_R', 'DRIVE_R'], R), ('PART2', 0x14, ['WRITING', 'SETUP_W', 'DRIVE_W'], W)]}[machine]
+      'c64': [('CODE', 0, ['COMMON', 'EVENTS', 'VARS'], ''), ('PART1', 0xC, ['READING', 'SETUP_R', 'DRIVE_R'], R), ('PART2', 0xC, ['WRITING', 'SETUP_W', 'DRIVE_W'], W), ('PART3', 0xC, ['LOADING', 'LOADED'], ALL)]}[machine]
 VARS = 'PAGE * 256 + $D88'
-text = {f: open(H + '/%s.s' % f).read() for f in FILES}
+def whole(name):                                 # a file, with those that it includes from ../cbm
+    return re.sub(r'^\.include "(\.\./cbm/.*)"$', lambda m: whole(m[1]), open(os.path.join(H, name)).read(), flags=re.M)
+text = {f: whole(f + '.s') for f in FILES}
 labels = {f: set(re.findall(r'^([A-Za-z_]\w*)(?::|\s*=)', t, re.M)) for f, t in text.items()}
 for f in FILES:
     for n in sorted(labels[f]):
@@ -33,8 +35,8 @@ for x in seg:
         (macros if inside else keep).append(l)
         if l.startswith('.endmacro'): inside = False
     seg[x] = keep
-inc = open(H + '/helper.inc').read()
-o = ['; The drive helper for a %s, made by one_file.py' % ('VIC-20' if vic else 'C64'), ';', '; REQUIRES BASE 1.0', '; REQUIRES DRIVE 1.1', '; REQUIRES BUS 1.0', '; RAM_PAGES %d' % (28 if vic else 29)] + ([] if vic else ['; UNDER_PAGES 16']) + ['; ZERO_PAGE 21', '; SYSTEMS ' + machine.upper()]
+inc = whole('helper.inc')
+o = ['; The drive helper for a %s, made by one_file.py' % ('VIC-20' if vic else 'C64'), ';', '; REQUIRES BASE 1.0', '; REQUIRES DRIVE 1.1', '; REQUIRES BUS 1.0', '; RAM_PAGES %d' % (28 if vic else 21)] + ([] if vic else ['; UNDER_PAGES 16']) + ['; ZERO_PAGE 21', '; SYSTEMS ' + machine.upper()]
 o += ['; %s PAGE %d JOBS %s' % (n, p, j) for n, p, s, j in AT if j]
 o += ['', 'SUM_1541 = $E1B4', 'SUM_1571 = $0A00', *('%s_BYTES = %d' % (n.upper(), os.path.getsize(os.path.join(bins, n))) for n in ('read', 'where', 'write_1', 'write_2'))] + [inc] + macros
 at = 0; v = []

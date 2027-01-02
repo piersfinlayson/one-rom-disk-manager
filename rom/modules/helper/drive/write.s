@@ -38,15 +38,16 @@ run_check:
     sta TRIES
     lda #$FF
     sta TURN
-    sta WANT                    ; next_header returns every sector's
-    sta WANT + 1
-    sta WANT + 2
+    ldx #WANT + 2 - S           ; S is what the check's CRC starts with, and next_header returns every sector's header
+ones:
+    sta S, x
+    dex
+    bpl ones
     ldx #110
 clear:
     sta RESULTS - 6, x
     dex
     bne clear
-    inx
     jmp CHECK_AT
 none:
     lda #$80

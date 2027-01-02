@@ -242,11 +242,19 @@ end
 -- when bit 6 of $8D is set.  MAME's disk controller finishes before the drive has
 -- read the last byte of the header, so the drive would find every header bad.
 -- This clears the bit where the DOS checks it, which is as revision 1 does.
+-- MAME crashes if Lua collects a tap while another at the same address is called.  So after a reset of
+-- the machine, which runs the script again, the taps from before it are removed here.
+for _, tap in pairs { dm_3k_write, dm_3k_read, dm_sector_tap } do tap:remove() end
+for _, taps in ipairs { cbm_crc_taps or {}, cbm_tap_ports or {} } do
+  for _, tap in ipairs(taps) do tap:remove() end
+end
 cbm_crc_taps = {}
-if model.layout == "d81" then
+-- CBM_DRIVE9 is drive 9, if it isn't CBM_DRIVE.
+do
   for _, n in ipairs { 8, 9 } do
     local d = drive_cpu(n)
-    if d then
+    local name = n == 9 and os.getenv("CBM_DRIVE9") or os.getenv("CBM_DRIVE") or "1541"
+    if d and MODELS[name].layout == "d81" then
       local pc = d.state["PC"]
       cbm_crc_taps[#cbm_crc_taps + 1] =
         d.spaces["program"]:install_read_tap(0x8D, 0x8D, "crc", function (_, data)

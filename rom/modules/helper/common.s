@@ -6,11 +6,15 @@
 ; REQUIRES BUS 1.0
 ; ZERO_PAGE 21
 .include "helper.inc"
-.import load, part_identify, part_command, part_start, release_all, sector_error, part_to_dos
+.ifdef VIC
+.import part_stop
+.endif
+.import load, part_identify, part_command, part_start, release_all, end_holds, sector_error, part_to_dos
 .export absent_drive, absent_syncs, pass
 .export timed_receive, timed_end, order, index_bit, sent_now, receive_fives, message, its_job, ask, wait_for, pulled, answer_in, answer_there, verdict
-.export stored, raw_bytes, crc, limit_start, limit_check, lines_free, send_bits, send_message, sealed, fail_with, need, simple, is_ours, release, hold_others
-.export rank, is_right, crc_start, codes
+.export stored, raw_bytes, crc, limit_start, limit_check, lines_free, send_bits, send_message, sealed, fail_with, need, simple, simple_ask, is_ours, release, hold_others
+.export rank, is_right, crc_start, codes, check_all, next_wanted
+.import todo
 .export ports, gone, part_held, index, drive_y, no_part, it_is, get_part
 .export target, has, msg, answer, tail, want, asked, sectors, result_error, place, absent, differs, headers, syncs, tries, number, no_id, absent_track, kept, kept_id, none, drive, track, flags
 .export since, count, sector, buffer, block, timeout, piece, its_part, limit, tables_are, operation, made_with, high_held, doing, slow, vars_end
@@ -55,7 +59,6 @@ no_id:  .res 1                  ; the drive, if its DOS couldn't read the disk's
 since:  .res 2                  ; when the request started
 limit:  .res 1                  ; in 256 ms
 number: .res 1
-other:  .res 1
 piece:  .res 1
 tail:   .res 4                  ; of a sector that is decoded
 its_part: .res 1
@@ -95,13 +98,21 @@ start:
     HIGH P_EVENTS
     bcs its_status
     jmp part_start
-stop:
-    HIGH P_EVENTS               ; a drive that isn't reset here is reset by the next ATN
-    bcs list
-    jmp release_all
-list:
-    clc
-    rts
+list:                           ; X = 0 once the ROM has used a drive's DOS.  Any other LIST has a block there
+    txa
+    bne its_status
+.ifdef VIC
+    .byte $2C
+stop:                           ; a drive that isn't reset here is reset by the next ATN
+    lda #1
+    sta its_part
+    HIGH P_EVENTS
+    bcs its_status
+    jmp part_stop
+.else
+    jmp end_holds
+stop = release_all
+.endif
 identify:
     sta block
     stx block + 1
@@ -118,76 +129,7 @@ command:
 its_status:                     ; One ROM doesn't have the part.  A = BAD_MODULE
     rts
 
-; release: Y = a drive less 8.  Our program ends in it, if it runs.  hold: it leaves the bus alone.  Both keep Y and drive
-release:
-    lda has, y
-    bpl nothing
-    and #<~(HAS_CORE | HAS_PART | LOADED)
-    sta has, y
-    ldx #JOB_RESET
-    .byte $2C
-hold:
-    ldx #JOB_HOLD
-    sty other
-    lda drive
-    pha
-    jsr drive_y
-    jsr simple_ask
-    lda Z_RELEASE
-    sta PORT_OUT
-    pla
-    sta drive
-    ldy other
-nothing:
-    rts
-; hold_others: every drive with our program but this one leaves the bus alone, because the DOS's protocol uses ATN
-hold_others:
-    ldy #DRIVES - 1
-each_hold:
-    lda has, y
-    bpl next_hold
-    tya
-    clc
-    adc #FIRST_DRIVE
-    cmp drive
-    beq next_hold
-    jsr hold
-next_hold:
-    dey
-    bpl each_hold
-    rts
-; index: Y = drive less 8, and A = what it has.  N set if our program runs
-index:
-    lda drive
-    sec
-    sbc #FIRST_DRIVE
-    tay
-    lda has, y
-    rts
-drive_y:                        ; drive = Y + 8, and A
-    tya
-    clc
-    adc #FIRST_DRIVE
-    sta drive
-    rts
-; is_ours: carry clear if drive is one that we support, and Y = drive less 8
-is_ours:
-    lda drive
-    sec
-    sbc #FIRST_DRIVE
-    tay
-    cmp #DRIVES
-    bcs isnt
-    lda has, y
-    asl a
-    asl a
-    lda #0
-    rol a
-    eor #1
-    lsr a
-isnt:
-    rts
-
+.include "../cbm/drives.s"
 ; transfer: a job that ends without all of its sectors is done again, 3 times in each of the 4 places of the head.  One that doesn't end is 3 times at most,
 ; with the loads
 transfer:
@@ -447,56 +389,39 @@ each_mask:
     bpl each_mask
     lda Z_TMP
     rts
-; index_bit: A = the bit of number A in its byte, and X = the byte's index
-index_bit:
-    pha
-    lsr a
-    lsr a
-    lsr a
-    tax
-    pla
-    and #7
-    tay
-    lda bits, y
-    rts
-bits:   .byte 1, 2, 4, 8, 16, 32, 64, 128
-; rank: A and Z_INDEX = how many of the request's sectors are before sector Z_SECTOR, which is its place in BUFFER.  Clobbers X and Y
-rank:
-    lda #0
-    sta Z_INDEX
-    ldy Z_SECTOR
-before:
-    dey
-    bmi counted
-    tya
-    pha
+.include "../cbm/sets.s"
+; next_wanted: takes the next sector out of todo, from Z_SECTOR on.  There is one.  Clobbers A, X and Y
+next_wanted:
+    lda Z_SECTOR
+    cmp sectors
+    bcc on_track
+    sbc sectors
+    sta Z_SECTOR
+on_track:                       ; A = Z_SECTOR
     jsr index_bit
-    and asked, x
-    beq not_asked
-    inc Z_INDEX
-not_asked:
-    pla
-    tay
-    bpl before                  ; always taken
-counted:
-    lda Z_INDEX
+    and todo, x
+    bne found
+    inc Z_SECTOR
+    bne next_wanted             ; always taken
+found:
+    eor todo, x
+    sta todo, x
     rts
-; is_right: sector A isn't wanted any more.  Clobbers A, X and Y
-is_right:
-    jsr index_bit
+; check_all: the message's sectors are all of the request's that have a header as far as is known, and they are wanted until they have been checked.  A sector that
+; is written again can go over the header of one that was right.  Clobbers A and X
+check_all:
+    ldx #2
+each_checked:
+    lda absent, x
     eor #$FF
-    and want, x
+    and asked, x
+    sta msg + 5, x
+    ora want, x
     sta want, x
-    rts
-; crc_start: what a CRC starts with, to S.  A = $FF.  Clobbers X
-crc_start:
-    lda #$FF
-    ldx #4
-ones:
-    sta S, x
     dex
-    bpl ones
+    bpl each_checked
     rts
+.include "../cbm/crc_start.s"
 codes:  .byte $0A, $0B, $12, $13, $0E, $0F, $16, $17, $09, $19, $1A, $1B, $0D, $1D, $1E, $15
 ; job_code: A = P_READING or P_WRITING.  Its part in RAM.  Carry set if One ROM doesn't have it, and then nothing has changed
 job_code:
@@ -552,36 +477,7 @@ get_part:                       ; from One ROM's RAM slot
     lda #<header
     ldx #>header
     jmp PART
-; ports: the port's values, which are lost when a routine of the module ends
-ports:
-    lda PORT_OUT
-    and #KEEP
-    ora #IDLE_BITS
-    sta Z_RELEASE
-    ora #DATA_OUT
-    sta Z_PULL
-    lda Z_RELEASE
-    ora #CLK_OUT
-    sta Z_BUSY
-.ifdef VIC
-    lda PORT_IN
-    and #CONST
-    ora #CLK_IN | DATA_IN
-.else
-    lda Z_RELEASE
-    ora #CLK_IN | DATA_IN
-.endif
-    sta Z_LAST
-    lda #0
-    ldx #4
-sample:
-    SHIFT
-    eor Z_LAST
-    dex
-    bne sample
-    sta none
-    rts
-
+.include "../cbm/ports.s"
 ; need: our program in drive.  Carry set if it isn't, and result_error if that is an error
 need:
     jsr index
@@ -592,9 +488,28 @@ need:
     cmp #3
     bcc gone
     jsr hold_others
+.ifdef VIC
     LOW P_LOADING
     bcs need_out
     jmp load
+.else
+    lda #P_LOADING              ; it goes where the job's code is, which comes back after it
+    jsr job_code
+    bcs need_out
+    jsr load
+    php
+    lda doing
+    jsr job_code
+    bcs no_job
+    plp
+    rts
+no_job:
+    plp
+    lda #0
+    sta result_error
+    sec
+    rts
+.endif
 has_it:
     clc
 need_out:
@@ -606,193 +521,7 @@ fail_with:
     sec
     rts
 
-; ask: the request in msg to drive, until it pulls its line.  Carry set if it doesn't within 0.13 s, and then it hasn't our program any more.  A drive that
-; gave up an exchange listens again after 65 ms
-ask:
-    inc number
-    lda number
-    and #$7F
-    sta msg + 1
-ask_the_same:
-    lda drive
-    ora #$20
-    sta msg
-    jsr sealed
-    lda #8
-    sta Z_BURSTS
-ask_again:
-    jsr send_message
-    bcs ask_out
-    ldx #CLK_IN                 ; the line that it answers with
-    lda Z_PULL                  ; DATA pulled: not ready to receive
-    ldy msg + 8
-    cpy #CLK_LINE
-    beq its_line
-    ldx #DATA_IN
-    lda Z_BUSY
-its_line:
-    sta PORT_OUT
-    txa
-    ldy #1
-    jsr pulled
-    bcc ask_out
-    lda Z_RELEASE
-    sta PORT_OUT
-    dec Z_BURSTS
-    bne ask_again
-    jsr index                   ; LOADED stays, so need finds out
-    and #<~(HAS_CORE | HAS_PART)
-    sta has, y
-    sec
-ask_out:
-    rts
-; simple: request X without anything more, and its answer
-simple:
-    jsr simple_ask
-    bcs ask_out
-    jmp answer_in
-simple_ask:                     ; the drive pulling its line is all the answer that a reset and a hold have
-    txa
-    jsr its_job
-    lda #CLK_LINE
-    sta msg + 8
-    jmp ask
-sealed:                         ; the message's CRC, and the port's values
-    lda #<msg
-    ldx #>msg
-    ldy #2
-    jsr crc
-    jmp ports
-; send_message: once both lines have been released.  CLK is pulled for 0.5 ms first, because a tick can keep the drive from seeing it
-send_message:
-    jsr lines_free
-    bcs ask_out
-    lda Z_BUSY
-    sta PORT_OUT
-    ldx #110
-held:
-    dex
-    bne held
-    lda #<msg
-    ldx #>msg
-    ldy #16
-; send_bits: Y bytes from A/X, a bit for each change of CLK, from the lowest.  Carry clear
-send_bits:
-    sta Z_SOURCE
-    stx Z_SOURCE + 1
-    sty Z_LAST
-    ldy #0
-bits_byte:
-    lda (Z_SOURCE), y
-    sta Z_TMP
-    ldx #BYTE_LOOPS
-byte_time:
-    dex
-    bne byte_time
-    ldx #8
-bits_bit:
-    lda PORT_OUT
-    and #<~DATA_OUT
-    lsr Z_TMP
-    bcc bit_0
-    ora #DATA_OUT
-bit_0:
-    sta PORT_OUT                ; DATA first, and then the change of CLK
-    eor #CLK_OUT
-    sta PORT_OUT
-    lda #BIT_LOOPS
-    sec
-bit_time:
-    sbc #1
-    bne bit_time
-    dex
-    bne bits_bit
-    iny
-    cpy Z_LAST
-    bne bits_byte
-    clc
-    rts
-; pulled: until the drive pulls line A, Y times 3 ms at most.  Carry set if it doesn't
-pulled:
-    ldx #0
-looking:
-    bit PORT_IN
-    beq it_is
-    dex
-    bne looking
-    dey
-    bne looking
-    sec
-    rts
-it_is:
-    clc
-    rts
-; sent_now: the computer has sent, and the drive sends next.  It pulls CLK first
-sent_now:
-    lda Z_PULL
-    sta PORT_OUT
-    lda #CLK_IN
-    ldy #4
-    bne pulled                  ; always taken
-; lines_free: waits until both lines are released for 3 ms.  Carry set after the limit
-lines_free:
-    lda Z_RELEASE
-    sta PORT_OUT
-free_again:
-    ldx #FREE_LOOPS
-free:
-    lda PORT_IN
-    and #CLK_IN | DATA_IN
-    cmp #CLK_IN | DATA_IN
-    bne not_free
-    dex
-    bne free
-    clc
-    rts
-not_free:
-    jsr limit_check
-    bcc free_again
-    rts
-; wait_for: until line A is released.  Carry set after the limit
-wait_for:
-    ldx #0
-waiting:
-    bit PORT_IN
-    bne it_is
-    dex
-    bne waiting
-    pha
-    jsr limit_check
-    pla
-    bcc waiting
-    rts
-; limit_start: the one limit of a request, 20 s, or 1 if A is less than 3
-limit_start:
-    ldx #20 * 1000 / 256
-    cmp #3
-    bcs not_idle
-    ldx #1000 / 256
-not_idle:
-    stx limit
-    jsr CLOCK
-    sta since
-    stx since + 1
-    rts
-; limit_check: carry set after it, and that is the request's error.  Sends PROGRESS too.  Keeps nothing
-limit_check:
-    jsr POLL
-    bcs over
-    jsr CLOCK
-    sec
-    sbc since
-    txa
-    sbc since + 1
-    cmp limit
-    bcs over
-    rts
-over:
-    jmp gone
-
+.include "../cbm/ask.s"
 ; answer_in: the drive's answer.  Until it's right, or the limit.  Carry set if there is none, or if its status isn't 0
 answer_in:
     lda #CLK_IN
@@ -951,44 +680,7 @@ raw_out:
 column_lo: .byte <RAW, <RAW_1, <RAW_2, <RAW_3, <RAW_4
 column_hi: .byte >RAW, >RAW_1, >RAW_2, >RAW_3, >RAW_4
 order:  .byte ORDER
-; crc: of Y fives from A/X, to S, and into the 6 bytes after them.  Z set if those were right.  The drive's has the same
-crc:
-    sta Z_SOURCE
-    stx Z_SOURCE + 1
-    sty Z_LAST
-    jsr crc_start
-    ldy #0
-    sec
-crc_five:
-    ldx #$FB
-crc_column:
-    eor (Z_SOURCE), y
-    eor <(S - $FB), x
-    rol a
-    sta <(S - $FB), x
-    iny
-    inx
-    bne crc_column
-    dec Z_LAST
-    bne crc_five
-    lda #0
-    sta Z_CHECK
-    rol a
-    sta S + 5
-    ldx #$FA
-crc_compare:
-    lda (Z_SOURCE), y
-    eor <(S - $FA), x
-    ora Z_CHECK
-    sta Z_CHECK
-    lda <(S - $FA), x
-    sta (Z_SOURCE), y
-    iny
-    inx
-    bne crc_compare
-    lda Z_CHECK
-    rts
-
+.include "../cbm/crc.s"
 ; timed_receive: receives 5 bytes, X times, from index Y.  No branch in the loop is taken, so it takes the same time wherever it is
 ; GAP: the rest of a gap of n cycles, of which the code round it takes used.  START changes each bit $FE to two nops, which take a cycle more, on a PAL VIC-20 and
 ; an NTSC C64

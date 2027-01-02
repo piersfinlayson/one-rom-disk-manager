@@ -780,7 +780,7 @@ fn damaged_disks() {
     let mut fs = m.open(f);
     let e = |r: io::Result<()>| r.unwrap_err().to_string();
     assert_eq!(e(fs.read(&["LOOP"], &mut io::sink())), format!("the file is damaged at track {} sector {}", starts[0].0, starts[0].1));
-    assert_eq!(e(fs.delete(&["OUTSIDE"])), "the file is damaged at track 18 sector 19");
+    assert_eq!(e(fs.read(&["OUTSIDE"], &mut io::sink())), "the file is damaged at track 18 sector 19");
     let why = "the map of free blocks is damaged. Use validate to repair it";
     assert_eq!(e(fs.create(&["BIG"], 160_000, &mut io::repeat(1), &new(FileType::Prg))), why);
     // A disk DOS doesn't write to.
@@ -788,6 +788,10 @@ fn damaged_disks() {
     let mut fs = m.open(f);
     assert_eq!(fs.delete(&["LOOP"]).unwrap_err().kind(), io::ErrorKind::ReadOnlyFilesystem);
     assert_eq!(fs.list(&[]).unwrap().len(), 2);
+    m.0.lock().unwrap()[at(18, 0) + 2] = b'A';
+    let mut fs = m.open(f);
+    fs.delete(&["OUTSIDE"]).unwrap();
+    assert_eq!(fs.list(&[]).unwrap().len(), 1);
 }
 
 /// Unclosed files are only taken out of the directory.

@@ -187,12 +187,14 @@ act_unit        = seen_resets + 1       ; the drive's number within its unit
 display_zp_end  = act_unit + 1
 .elseif .defined(SCR_LATE)
 part_due        = seen_resets + 1       ; set until image 1 has called show_part
-display_zp_end  = part_due + 1
+key_seen        = part_due + 1          ; KEY_LOOK's
+display_zp_end  = key_seen + 1
 spare_zp        = display_zp_end
 SPARE_ZP_LENGTH = CONFIG_MODULE_CALL_ZP - spare_zp
 .assert part_due = PART_DUE_AT .and act_on = ACT_ON_AT, error, "screen_defs.s has them"
 .else
-display_zp_end  = seen_resets + 1
+key_seen        = seen_resets + 1       ; KEY_LOOK's
+display_zp_end  = key_seen + 1
 .endif
 
 .if .defined(CONFIG_APPLE2)
@@ -718,10 +720,62 @@ act_end:
 
 ; ---------------------------------------------------------------------------
 ; look_at_key
-; Checks Space, and records that it was pressed.  Call it often while a request runs.
+; Checks Space, and records that it was pressed.  KEY_LOOK has recorded it while a request ran.
 ; Clobbers: A, X, Y
 ; ---------------------------------------------------------------------------
 
+.ifdef CONFIG_KEY_SEEN
+.assert key_seen = CONFIG_KEY_SEEN, error, "cbm_config.s has it"
+
+KEY_WAS_UP      = 1             ; in key_held: at the last look that found a press
+KEY_WAS_DOWN    = 2             ; the same press can go on into the next request
+
+look_at_key:
+    jsr scr_space
+    ldy key_seen
+    ldx #0
+    stx key_seen
+    cmp #0
+    beq @up
+    ldx key_held
+    bne @down
+    sta key_pressed
+@down:
+    lda #KEY_WAS_DOWN
+@held:
+    sta key_held
+    ldy #KEY_AT
+    jmp set_now
+@up:
+    lda key_held
+    beq @seen
+    tya
+    pha
+    ldy #KEY_AT
+    jsr since
+    cpx #0
+    bne @released
+    cmp #T_KEY
+@released:
+    pla
+    bcc @out                    ; cpx set it, and cmp clears it
+    tay
+    lda key_held
+    ldx #0
+    stx key_held
+    cmp #KEY_WAS_DOWN
+    beq @out
+@seen:
+    tya
+    and #CONFIG_KEY_ROW
+    beq @out
+    lda #KEY_SPACE_CODE
+    sta key_pressed
+    lda #KEY_WAS_UP
+    bne @held                   ; always taken
+@out:
+    rts
+.else
 look_at_key:
     jsr scr_space
     beq @up
@@ -746,6 +800,7 @@ look_at_key:
     sta key_held
 @out:
     rts
+.endif
 
 ; ---------------------------------------------------------------------------
 ; idle

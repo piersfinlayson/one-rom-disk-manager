@@ -4,6 +4,9 @@
     .include "dm_defs.s"
     .include "dm_module_defs.s"
     .include "plat_defs.s"
+.ifndef CONFIG_DM_NO_DOS
+    .include "bus_defs.s"
+.endif
 
 .import dm_buf
 .import dm_hdr

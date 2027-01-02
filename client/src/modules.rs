@@ -32,6 +32,12 @@ pub fn spacings(system: &str, model: &str) -> Option<Spacings> {
     SETS.iter().find(|(name, s, _)| *s == system && used(name)).map(|s| s.2)
 }
 
+/// The sectors that a drive with MODEL `model` reads and writes at once. None for a sector.
+pub fn side(model: &str) -> Option<u32> {
+    let uses = |r: &&Row| matches!(r.uses, Use::Models(m) if m.iter().any(|m| model.contains(m)));
+    MODULES.iter().filter(uses).map(|r| r.requests as u32).find(|&n| n != 0)
+}
+
 /// What a job does with a disk. A module's part is sent for the jobs that use it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
@@ -64,15 +70,22 @@ pub struct Row {
     pub uses: Use,
     /// Whether the job can't be done without it.
     pub required: bool,
+    /// The pages that a request of its drive should have, where modules and requests share RAM.
+    /// A module that can run from its slot does, if there isn't room for them otherwise.
+    pub requests: u8,
 }
 
+/// A side of a track of a 1581, which the drive reads and writes at once.
+const SIDE_1581: u8 = 20;
+
 pub static MODULES: &[Row] = &[
-    Row { name: "map", uses: Use::Screen, required: false },
+    Row { name: "map", uses: Use::Screen, required: false, requests: 0 },
     // `build.rs` includes the test modules' files.
     #[cfg(or_dm_test_modules)]
-    Row { name: "test", uses: Use::Models(&["CBM DOS", "Disk II"]), required: false },
+    Row { name: "test", uses: Use::Models(&["CBM DOS", "Disk II"]), required: false, requests: 0 },
     // The drive helper.
-    Row { name: "helper", uses: Use::Models(&["1541", "1570", "1571"]), required: false },
+    Row { name: "helper", uses: Use::Models(&["1541", "1570", "1571"]), required: false, requests: 0 },
+    Row { name: "helper1581", uses: Use::Models(&["1581"]), required: false, requests: SIDE_1581 },
 ];
 
 /// The group numbers, from 1.
@@ -381,7 +394,7 @@ fn highest(first: u32, size: u32, n: u32, others: &[(u32, u32)]) -> Option<(u32,
 /// Chooses memory, slots and a place for `file`. `keep` has the loaded modules that
 /// the new one's memory can't have. A module that may not replace any gets None
 /// instead.
-fn place(info: &Info, list: &List, file: &File, may_replace: bool) -> Result<Place, NoRoom> {
+fn place(info: &Info, list: &List, file: &File, may_replace: bool, from_slot: bool) -> Result<Place, NoRoom> {
     // A module with the same number goes anyway.
     let others: Vec<&Loaded> = list.modules.iter().filter(|m| m.number() != file.number()).collect();
     let zero_page = info.areas(AREA_ZERO_PAGE).find(|a| a.size >= file.zero_page as u16);
@@ -436,6 +449,7 @@ fn place(info: &Info, list: &List, file: &File, may_replace: bool) -> Result<Pla
     let ram_cost = in_ram.map(|(_, c)| c);
     let slot_cost = in_slot.map(|(_, _, _, c)| c);
     let use_slot = match (ram_cost, slot_cost) {
+        (_, Some(0)) if from_slot => true,
         (Some(0), _) | (Some(_), None) => false,
         (_, Some(0)) | (None, Some(_)) => true,
         (Some(r), Some(s)) => s < r,
@@ -531,8 +545,8 @@ pub struct Wanted<'a> {
     /// the job doesn't use makes MAX_DATA smaller.
     pub shares_ram: bool,
     pub job: Job,
-    /// The drive's MODEL.
-    pub model: &'a str,
+    /// MODEL of that drive, and of each other drive that the command has used.
+    pub models: &'a [&'a str],
     /// The drive's name in messages.
     pub drive: &'a str,
     /// The command, for messages.
@@ -674,6 +688,7 @@ fn load_one(
     row: &Row,
     w: &Wanted,
     kept: &[u16],
+    from_slot: bool,
 ) -> io::Result<Option<u16>> {
     let fail = |f: Failure| if row.required { Err(f.error(w)) } else { Ok(None) };
     let may_replace = !matches!(row.uses, Use::Screen);
@@ -695,7 +710,7 @@ fn load_one(
             send_parts(rom, &info, loaded, &file, w.job)?;
             return Ok(Some(number));
         }
-        let at = match place(&info, &list, &file, may_replace) {
+        let at = match place(&info, &list, &file, may_replace, from_slot) {
             Ok(at) => at,
             Err(NoRoom::Slots(n, has)) => return fail(Failure::Slots(n, has)),
             Err(NoRoom::Memory(n, has)) => return fail(Failure::Memory(n, has)),
@@ -801,7 +816,7 @@ pub fn load(rom: &mut dyn Rom, w: &Wanted) -> io::Result<()> {
 fn load_from(rom: &mut dyn Rom, w: &Wanted, table: &[Row], files: &[(&str, &str, &[u8])]) -> io::Result<()> {
     let used = |r: &&Row| match r.uses {
         Use::Screen => true,
-        Use::Models(models) => models.iter().any(|m| w.model.contains(m)),
+        Use::Models(models) => models.iter().any(|m| w.models.iter().any(|d| d.contains(m))),
     };
     let has_file = |r: &&Row| files.iter().any(|(n, s, _)| *n == r.name && s.split('.').next() == Some(w.system));
     let mut rows: Vec<&Row> = table.iter().filter(used).filter(has_file).collect();
@@ -810,14 +825,18 @@ fn load_from(rom: &mut dyn Rom, w: &Wanted, table: &[Row], files: &[(&str, &str,
     if rows.is_empty() && !w.shares_ram {
         return Ok(());
     }
+    let mut from_slot = false;
     if w.shares_ram {
         let info = module_info(rom)?;
-        let wanted: Vec<u16> =
-            rows.iter().filter_map(|r| choose(files, r.name, w.system, &info.groups).ok()).map(|f| f.number()).collect();
+        let wanted: Vec<File> = rows.iter().filter_map(|r| choose(files, r.name, w.system, &info.groups).ok()).collect();
+        let requests = rows.iter().map(|r| r.requests as usize).max().unwrap_or(0);
+        let room = info.areas(AREA_RAM).map(|a| (a.size >> 8) as usize).max().unwrap_or(0);
+        from_slot = requests != 0 && wanted.iter().map(|f| f.ram_pages as usize).sum::<usize>() + requests > room;
+        let stays = |m: &Loaded| wanted.iter().any(|f| f.number() == m.number() && !(from_slot && f.one_rom));
         let remove = module_list(rom)?
             .modules
             .iter()
-            .filter(|m| !wanted.contains(&m.number()) && m.areas(AREA_RAM).next().is_some())
+            .filter(|m| !stays(m) && m.areas(AREA_RAM).next().is_some())
             .fold(0, |bits, m| bits | 1 << m.place);
         if remove != 0 {
             unload(rom, info.build, remove)?;
@@ -825,7 +844,7 @@ fn load_from(rom: &mut dyn Rom, w: &Wanted, table: &[Row], files: &[(&str, &str,
     }
     let mut kept = Vec::new();
     for row in rows {
-        kept.extend(load_one(rom, files, row, w, &kept)?);
+        kept.extend(load_one(rom, files, row, w, &kept, from_slot)?);
     }
     Ok(())
 }

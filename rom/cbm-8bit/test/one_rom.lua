@@ -94,6 +94,8 @@ local recent = {}                               -- the last reads of the command
 local gone_until = 0                            -- from program()
 local unchanged = true                          -- no SLOT_POKE to it since it was loaded
 local waiting, at = "", 1                       -- bytes from the client
+local region                                    -- MAME's own copy of the ROM, while it serves the image
+local serve, watch                              -- below
 
 function dev.receive(s)
   waiting, at = waiting:sub(at) .. s, 1
@@ -107,7 +109,11 @@ local function fatal(fmt, ...)
 end
 
 -- The back channel is part of the image, which keeps what was written to it.
-local function put(i, v) slots[active].written[bch_base - o.base + i] = v & 0xFF end
+local function write(at, v)
+  slots[active].written[at] = v
+  if region then region:write_u8(at, v) end
+end
+local function put(i, v) write(bch_base - o.base + i, v & 0xFF) end
 
 -- The disk manager's image is 0 in the back channel.
 local function there(i)
@@ -140,6 +146,7 @@ local function execute(g, c, a)
   if fault == "refuse" then answer(false) return end
   if g == 0xAA then
     cmd_resp = false
+    watch()
     dev.stats.resets = dev.stats.resets + 1
   elseif g == 0x02 and c == 0x02 then           -- LOAD_SLOT
     dev.stats.loads = dev.stats.loads + 1
@@ -155,7 +162,7 @@ local function execute(g, c, a)
     put(3, token >> 8)
     put(4, ~COMPLETE)
     local ok = slot(a[1])
-    if ok then active, unchanged = a[1], false end      -- it doesn't know a slot it didn't load
+    if ok then active, unchanged = a[1], false serve() end      -- it doesn't know a slot it didn't load
     put(5, ok and STATUS_OK or ~STATUS_OK)
     put(4, COMPLETE)
   elseif g == 0x02 then                         -- SLOT_POKE
@@ -164,7 +171,7 @@ local function execute(g, c, a)
     dev.stats.pokes = (dev.stats.pokes or 0) + 1
     if ok then
       s.written[to] = a[1]
-      if a[5] == active then unchanged = false end
+      if a[5] == active then unchanged = false write(to, a[1]) end
     else
       dev.stats.pokes_failed = (dev.stats.pokes_failed or 0) + 1
       if dev.stats.pokes_failed < 4 then
@@ -178,11 +185,13 @@ local function execute(g, c, a)
   elseif g == 0x00 and c == 0x04 then           -- SWITCH_AND_EXIT
     if slot(a[1]) then active, unchanged = a[1], false end
     cmd_resp = false
+    watch()
   elseif g == 0x00 and c ~= 0x01 then           -- EXIT_CMD_RESP_ACK and _RESTORE
     if not cmd_resp then return end
     if c == 0x02 then answer(true) end
     if c == 0x06 then for i = 1, a[9] do put(i - 1, a[i]) end end
     cmd_resp = false
+    watch()
   elseif g == 0x00 then                         -- ENTER_CMD_RESP
     cmd_resp = true
     bch_base = o.base + (a[3] | a[4] << 8)
@@ -254,6 +263,7 @@ local group, command, args, want = nil, nil, {}, 0
 function dev.restart()
   cmd_resp, group, command, want, unchanged = false, nil, nil, 0, true
   slots, active = { [0] = { image = slots[0].image, written = {} } }, 0
+  watch()
 end
 
 local function run_command()
@@ -288,6 +298,11 @@ local function byte_in(b)
     -- Before the session opens, the machine's own reads of the ROM can look
     -- like the start of a reset.
     if cmd_resp then
+      if command == 0xAA then           -- a computer that was reset in the middle of a command sends RESET next
+        group, command, knocked = nil, nil, false
+        answer(false)
+        return
+      end
       print(table.concat(recent, ' ')) fatal("command %02X/%02X isn't one the disk manager uses", group, command)
     end
     group, command, knocked = nil, nil, false
@@ -305,7 +320,7 @@ function dev.program(s, seconds)
 end
 
 function dev.poke(at, s)
-  for i = 1, #s do slots[active].written[at + i - 1] = s:byte(i) end
+  for i = 1, #s do write(at + i - 1, s:byte(i)) end
 end
 
 function dev.poked() unchanged = false end
@@ -333,6 +348,7 @@ local allowed, allowed_end, stray = nil, 0, 0   -- from dev.strays()
 
 function dev.strays(at, n)
   allowed = at
+  watch()
   if not at then return stray end
   allowed_end, stray = at + n, 0
 end
@@ -352,7 +368,8 @@ function dev.read(at, n)
 end
 
 -- A C64's processor port switches its ROMs out, and One ROM isn't read then.
-local port = o.port and emu.item(o.port.items["0/m_port"])
+-- MAME 0.285 has another name for it than 0.289.
+local port = o.port and emu.item((assert(o.port.items["0/m_port"] or o.port.items["0/port"], "MAME has no item for the processor port")))
 local function selected(offset)
   if o.selected then return o.selected(offset) end
   return not port or port:read(0) & 0x02 ~= 0
@@ -375,36 +392,94 @@ if selects then
   one_rom_else_read = mem:install_read_tap(0x0000, o.base - 1, "else_read", function () elsewhere = true end)
   one_rom_else_write = mem:install_write_tap(0x0000, o.base - 1, "else_write", function () elsewhere = true end)
 end
-one_rom_tap = mem:install_read_tap(o.base + (o.first or 0), o.base + (o.whole and o.size or math.min(o.size, 0x2000)) - 1, "one_rom",
-  function (offset, value)
-    if quiet then return served(offset - o.base, value) end
-    if not selected(offset) then return end
-    if o.half and o.half(offset, value) then return served(offset - o.base + 0x4000, value) end
-    look(offset - o.base)
-    if selects then
-      local captured = elsewhere
-      elsewhere = false
-      if not captured then
-        if cmd_resp and (offset - o.base) >> 8 == (o.page or 0) then dev.missed = dev.missed + 1 end
-        return served(offset - o.base, value)
-      end
+local function read(offset, value)
+  if quiet then return served(offset - o.base, value) end
+  if not selected(offset) then return end
+  if o.half and o.half(offset, value) then return served(offset - o.base + 0x4000, value) end
+  look(offset - o.base)
+  if selects then
+    local captured = elsewhere
+    elsewhere = false
+    if not captured then
+      if cmd_resp and (offset - o.base) >> 8 == (o.page or 0) then dev.missed = dev.missed + 1 end
+      return served(offset - o.base, value)
     end
-    if now() >= gone_until and not dev.deaf and not (cmd_resp and (offset - o.base) >> 8 ~= (o.page or 0)) then
-      if cmd_resp then
-        recent[#recent + 1] = string.format("%04X:%02X", cpu and cpu.state["CURPC"].value or 0, offset & 0xFF)
-        if #recent > 40 then table.remove(recent, 1) end
-      end
-      byte_in(offset & 0xFF)
+  end
+  if now() >= gone_until and not dev.deaf and not (cmd_resp and (offset - o.base) >> 8 ~= (o.page or 0)) then
+    if cmd_resp then
+      recent[#recent + 1] = string.format("%04X:%02X", cpu and cpu.state["CURPC"].value or 0, offset & 0xFF)
+      if #recent > 40 then table.remove(recent, 1) end
     end
-    return served(offset - o.base, value)
-  end)
-if o.size > 0x2000 and not o.whole then
-  one_rom_upper_tap = mem:install_read_tap(o.upper, o.upper + 0x1FFF, "one_rom_upper",
-    function (offset, value)
-      if not quiet and not selected(offset) then return end
-      if not quiet then look(offset - o.upper + 0x2000) end
-      return served(offset - o.upper + 0x2000, value)
-    end)
+    byte_in(offset & 0xFF)
+  end
+  return served(offset - o.base, value)
 end
+local function read_upper(offset, value)
+  if not quiet and not selected(offset) then return end
+  if not quiet then look(offset - o.upper + 0x2000) end
+  return served(offset - o.upper + 0x2000, value)
+end
+
+-- Lua is slow, and a VIC-20 runs its program from this ROM.  So in command-response mode, where One ROM
+-- only looks at the command page, MAME reads its own copy of the ROM, and that has the image.
+local own, original = nil, dev.flash[1]         -- that copy, and what MAME loaded into it
+
+local function fill(image, written)
+  for i = 0, o.size - 8, 8 do own:write_u64(i, (string.unpack("<I8", image, i % #image + 1))) end
+  for i, v in pairs(written) do if i < o.size then own:write_u8(i, v) end end
+end
+
+if not selects and not o.half and not o.selected and not o.first and not o.whole then
+  own = one_rom_own                             -- from before the machine was reset
+  if own then fill(original, {}) end
+  for _, r in pairs(own and {} or manager.machine.memory.regions) do
+    local same = r.size == o.size
+    for i = 0, o.size - 1 do same = same and r:read_u8(i) == original:byte(i + 1) end
+    if same then own = r end
+  end
+  one_rom_own = own
+end
+
+-- Writes the image it serves to MAME's copy.
+function serve()
+  if region then fill(slots[active].image or original, slots[active].written) end
+end
+
+local function taps()
+  for _, name in ipairs { "one_rom_tap", "one_rom_upper_tap" } do
+    if _G[name] then _G[name]:remove() _G[name] = nil end
+  end
+  if region then
+    local page = o.base + (o.page or 0) * 256
+    one_rom_tap = mem:install_read_tap(page, page + 255, "one_rom", read)
+    return
+  end
+  one_rom_tap = mem:install_read_tap(o.base + (o.first or 0), o.base + (o.whole and o.size or math.min(o.size, 0x2000)) - 1, "one_rom", read)
+  if o.size > 0x2000 and not o.whole then
+    one_rom_upper_tap = mem:install_read_tap(o.upper, o.upper + 0x1FFF, "one_rom_upper", read_upper)
+  end
+end
+taps()
+
+-- Has Lua read everything again.  A tap can't be changed while it is called, so that is done after the
+-- instruction, and MAME's copy has the image that is served until then.
+function watch()
+  if not region then return end
+  serve()
+  region = nil
+  coroutine.wrap(function ()
+    emu.wait(0)
+    if region then return end
+    taps()
+    fill(original, {})
+  end)()
+end
+
+one_rom_frame = own and emu.add_machine_frame_notifier(function ()
+  if region or not cmd_resp or allowed or now() < gone_until then return end
+  region = own
+  serve()
+  taps()
+end)
 
 return dev

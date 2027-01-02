@@ -15,6 +15,7 @@ mod volume;
 
 pub use dos::DOS;
 #[cfg(test)]
+#[cfg(all(test, unix))]
 pub use dos::{DOS33, PRODOS};
 
 use std::collections::BTreeMap;

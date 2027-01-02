@@ -63,3 +63,13 @@ BUS_TMP2    = CONFIG_CBM_ZP_BASE + 4
 BUS_TMP3    = CONFIG_CBM_ZP_BASE + 5
 
 DOS_ZP_BASE = CONFIG_CBM_ZP_BASE + 6
+
+; KEY_LOOK — records in key_seen that Space is down, for look_at_key in dm_display.s.  Clobbers A.  Keeps carry.
+.macro KEY_LOOK
+.ifdef CONFIG_KEY_SEEN
+    lda CONFIG_KEY_PORT
+    eor #$FF
+    ora CONFIG_KEY_SEEN
+    sta CONFIG_KEY_SEEN
+.endif
+.endmacro

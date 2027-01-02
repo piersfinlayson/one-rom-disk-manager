@@ -244,6 +244,7 @@ send_byte:
     sta BUS_BYTE
     ror BUS_TMP1                ; bit 7 = last byte
     stx BUS_TMP2
+    KEY_LOOK
 @release:
     jsr clk_release
     ldx #0
@@ -254,6 +255,7 @@ send_byte:
     nop
     dex
     bne @ready
+    KEY_LOOK                    ; much shorter than the 200 us in which CLK has to be pulled
     dec BUS_TMP3
     bne @ready
 
@@ -349,6 +351,7 @@ data_low:
 ; ---------------------------------------------------------------------------
 
 bus_recv:
+    KEY_LOOK
     ldx #0
     stx BUS_TMP3
 @ready:                         ; the two loops take about a second
@@ -357,6 +360,7 @@ bus_recv:
     nop
     dex
     bne @ready
+    KEY_LOOK
     dec BUS_TMP3
     bne @ready
     jsr iec_waiting

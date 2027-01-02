@@ -1,0 +1,215 @@
+# emulators.txt — the emulator runs in CI, for emulate.py
+#
+# The time is the seconds a run takes in Ubuntu's MAME 0.285 on a Mac with an M-series processor.
+# emulate.py has a run's limit from it.  The other columns are the variables in the run.sh of a
+# directory in rom/, where - is none:
+#
+# time directory CBM_TARGET CBM_EXP CBM_DRIVE CBM_RUNS
+
+16   c64      image1     -    1541 session
+25   c64      image1     -    1541 drives
+63   c64      image1     -    1541 sectors
+81   c64      image1     -    1541 order
+276  c64      image1     -    1541 faults
+41   c64      image1     -    1541 suspend
+61   c64      image1     -    1541 image2
+32   c64      image1     -    1541 display
+3    c64      image1     -    1541 states
+
+19   c64      image1-pal -    1541 session
+35   c64      image1-pal -    1541 drives
+53   c64      image1-pal -    1541 sectors
+61   c64      image1-pal -    1541 order
+237  c64      image1-pal -    1541 faults
+59   c64      image1-pal -    1541 suspend
+55   c64      image1-pal -    1541 image2
+53   c64      image1-pal -    1541 display
+4    c64      image1-pal -    1541 states
+
+24   c64      combined   -    1541 session
+34   c64      combined   -    1541 drives
+54   c64      combined   -    1541 sectors
+62   c64      combined   -    1541 order
+244  c64      combined   -    1541 faults
+50   c64      combined   -    1541 suspend
+65   c64      combined   -    1541 image2
+41   c64      combined   -    1541 display
+4    c64      combined   -    1541 states
+168  c64      combined   -    1541 reply_reset
+13   c64      combined   -    1541 modules
+15   c64      combined   -    1541 set
+27   c64      combined   -    1541 helper
+15   c64      combined   -    1541 helper_dos
+15   c64      combined   -    1541 helper_set
+
+28   c64      image1     -    1540 session
+35   c64      image1     -    1540 drives
+55   c64      image1     -    1540 sectors
+15   c64      image1     -    1540 hung
+4    c64      image1     -    1540 format
+69   c64      image1     -    1540 order
+238  c64      image1     -    1540 faults
+61   c64      image1     -    1540 suspend
+56   c64      image1     -    1540 image2
+
+23   c64      image1     -    1570 session
+48   c64      image1     -    1570 drives
+58   c64      image1     -    1570 sectors
+18   c64      image1     -    1570 hung
+3    c64      image1     -    1570 format
+66   c64      image1     -    1570 order
+245  c64      image1     -    1570 faults
+49   c64      image1     -    1570 suspend
+58   c64      image1     -    1570 image2
+
+28   c64      image1     -    1571 session
+51   c64      image1     -    1571 drives
+55   c64      image1     -    1571 sectors
+68   c64      image1     -    1571 order
+257  c64      image1     -    1571 faults
+48   c64      image1     -    1571 suspend
+59   c64      image1     -    1571 sides
+
+28   c64      image1     -    1581 session
+25   c64      image1     -    1581 drives
+66   c64      image1     -    1581 sectors
+27   c64      image1     -    1581 hung
+5    c64      image1     -    1581 format
+73   c64      image1     -    1581 order
+55   c64      image1     -    1581 faults
+36   c64      image1     -    1581 suspend
+59   c64      image1     -    1581 image2
+
+7    vic20    pal        3k   1541 session
+23   vic20    pal        3k   1541 drives
+11   vic20    pal        3k   1541 sectors
+5    vic20    pal        3k   1541 hung
+4    vic20    pal        3k   1541 format
+8    vic20    pal        3k   1541 order
+244  vic20    pal        3k   1541 faults
+54   vic20    pal        3k   1541 suspend
+13   vic20    pal        3k   1541 image2
+
+10   vic20    ntsc       8k   1541 session
+24   vic20    ntsc       8k   1541 drives
+41   vic20    ntsc       8k   1541 sectors
+5    vic20    ntsc       8k   1541 hung
+5    vic20    ntsc       8k   1541 format
+46   vic20    ntsc       8k   1541 order
+252  vic20    ntsc       8k   1541 faults
+43   vic20    ntsc       8k   1541 suspend
+14   vic20    ntsc       8k   1541 image2
+90   vic20    ntsc       8k   1541 reply_reset
+
+15   vic20    pal        8k   1541 modules
+20   vic20    pal        8k   1541 set
+55   vic20    pal        8k   1541 helper
+20   vic20    pal        8k   1541 helper_dos
+14   vic20    pal        8k   1541 helper_set
+
+44   vic20    pal        8k   1571 room.3F
+41   vic20    pal        8k   1571 room.24
+
+9    vic20    pal        16k  1541 session
+25   vic20    pal        16k  1541 drives
+42   vic20    pal        16k  1541 sectors
+5    vic20    pal        16k  1541 hung
+4    vic20    pal        16k  1541 format
+43   vic20    pal        16k  1541 order
+244  vic20    pal        16k  1541 faults
+46   vic20    pal        16k  1541 suspend
+12   vic20    pal        16k  1541 image2
+
+5    vic20    pal        none 1541 session
+28   vic20    pal        none 1541 drives
+13   vic20    pal        none 1541 sectors
+7    vic20    pal        none 1541 hung
+4    vic20    pal        none 1541 format
+10   vic20    pal        none 1541 order
+246  vic20    pal        none 1541 faults
+45   vic20    pal        none 1541 suspend
+9    vic20    pal        none 1541 image2
+
+8    vic20    pal        3k   1540 session
+25   vic20    pal        3k   1540 drives
+15   vic20    pal        3k   1540 sectors
+5    vic20    pal        3k   1540 hung
+4    vic20    pal        3k   1540 format
+10   vic20    pal        3k   1540 order
+232  vic20    pal        3k   1540 faults
+43   vic20    pal        3k   1540 suspend
+10   vic20    pal        3k   1540 image2
+
+5    vic20    pal        3k   1570 session
+49   vic20    pal        3k   1570 drives
+10   vic20    pal        3k   1570 sectors
+24   vic20    pal        3k   1570 hung
+3    vic20    pal        3k   1570 format
+6    vic20    pal        3k   1570 order
+343  vic20    pal        3k   1570 faults
+55   vic20    pal        3k   1570 suspend
+10   vic20    pal        3k   1570 image2
+
+7    vic20    pal        3k   1571 session
+40   vic20    pal        3k   1571 drives
+12   vic20    pal        3k   1571 sectors
+8    vic20    pal        3k   1571 order
+250  vic20    pal        3k   1571 faults
+48   vic20    pal        3k   1571 suspend
+22   vic20    pal        3k   1571 sides
+
+5    vic20    pal        3k   1581 session
+13   vic20    pal        3k   1581 drives
+10   vic20    pal        3k   1581 sectors
+17   vic20    pal        3k   1581 hung
+6    vic20    pal        3k   1581 format
+8    vic20    pal        3k   1581 order
+47   vic20    pal        3k   1581 faults
+21   vic20    pal        3k   1581 suspend
+14   vic20    pal        3k   1581 image2
+
+1    cbm-8bit c64        -    1541 empty
+5    cbm-8bit c64        -    1541 bus
+67   cbm-8bit c64        -    1541 read
+87   cbm-8bit c64        -    1541 write
+2    cbm-8bit c64        -    1541 errors
+70   cbm-8bit c64        -    1541 faults
+338  cbm-8bit c64        -    1541 format
+
+1    cbm-8bit c64p       -    1541 empty
+3    cbm-8bit c64p       -    1541 bus
+70   cbm-8bit c64p       -    1541 read
+117  cbm-8bit c64p       -    1541 write
+1    cbm-8bit c64p       -    1541 errors
+52   cbm-8bit c64p       -    1541 faults
+365  cbm-8bit c64p       -    1541 format
+
+1    cbm-8bit vic20      -    1541 empty
+1    cbm-8bit vic20      -    1541 bus
+52   cbm-8bit vic20      -    1541 read
+74   cbm-8bit vic20      -    1541 write
+1    cbm-8bit vic20      -    1541 errors
+55   cbm-8bit vic20      -    1541 faults
+282  cbm-8bit vic20      -    1541 format
+
+1    cbm-8bit vic20p     -    1541 empty
+1    cbm-8bit vic20p     -    1541 bus
+58   cbm-8bit vic20p     -    1541 read
+73   cbm-8bit vic20p     -    1541 write
+1    cbm-8bit vic20p     -    1541 errors
+35   cbm-8bit vic20p     -    1541 faults
+283  cbm-8bit vic20p     -    1541 format
+120  c64      combined   -    1581 helper_1581.bad
+43   c64      combined   -    1581 helper_1581.changed
+9    c64      combined   -    1581 helper_1581.protected
+113  c64      combined   -    1581 helper_1581.power
+55   c64      combined   -    1581 helper_1581.rom
+34   c64      combined   -    1581 helper_1581.unwritten
+197  c64      combined   -    1581 helper_1581.reset
+82   vic20    pal        8k   1581 helper_1581.bad
+27   vic20    pal        8k   1581 helper_1581.changed
+13   vic20    pal        8k   1581 helper_1581.protected
+73   vic20    pal        8k   1581 helper_1581.power
+30   vic20    pal        8k   1581 helper_1581.rom
+22   vic20    pal        8k   1581 helper_1581.unwritten
+177  vic20    pal        8k   1581 helper_1581.reset

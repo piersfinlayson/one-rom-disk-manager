@@ -6,6 +6,7 @@
 
 .import bus_init
 .import drv_detect
+.import drv_unfinished
 VAR_IMPORT drv_activity
 .import display_start
 .import plat_activity
@@ -104,5 +105,6 @@ dm_start:
     jsr display_start
     jsr plat_activity
     jsr drv_detect
+    jsr drv_unfinished
     jsr finish
     jmp dm_run

@@ -7,6 +7,7 @@
 # run on anything but the real files proves nothing, so there is no default.
 #
 # CBM_TARGET is c64, c64p, vic20 or vic20p.  The default is all of them.
+# CBM_RUNS is the runs, from empty, bus, read, write, errors, faults and format.  The default is all of them.
 # CBM_TIMES=1 measures times and leaves out the checks.
 #
 # CBM_DRIVE_BIOS is the 1541's ROM revision as MAME names it, r5 by default.
@@ -74,13 +75,13 @@ END
     # On macOS SDL moves the desktop to a new Space even under -video none.
     # The dummy driver prevents that.  MAME reports a wrong checksum for the
     # kernal, which is the image under test.
-    SDL_VIDEODRIVER=dummy \
+    SDL_VIDEODRIVER=dummy TEST_LUA="$lua" \
     "$MAME" "$CBM_TARGET" $exp "$@" -rompath "$work/roms" \
          -video none -sound none -skip_gameinfo -nothrottle \
          -seconds_to_run "${CBM_SECONDS:-20000}" \
          -cfg_directory "$work/cfg/$name" -nvram_directory "$work/nvram/$name" \
          -snapshot_directory "$work" \
-         -autoboot_script "$lua" > "$work/$name.log" 2>&1
+         -autoboot_script "$here/../../test/boot.lua" > "$work/$name.log" 2>&1
 }
 
 # report <name> — prints a run's results.  Fails if a check failed or the run
@@ -138,7 +139,7 @@ for CBM_TARGET in ${CBM_TARGET:-c64 c64p vic20 vic20p}; do
         names="$names one.UI+ one.UI- disk.UI+.read.6,6,6,6
                disk.UI-.read.17,16,15,15 format_times"
     else
-        names="empty bus read write errors faults format"
+        names=${CBM_RUNS:-empty bus read write errors faults format}
     fi
     for name in $names; do
         case "$name" in

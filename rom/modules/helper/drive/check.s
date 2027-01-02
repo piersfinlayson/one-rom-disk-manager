@@ -1,13 +1,15 @@
 ; check.s — the part that checks the sectors of a request after a write.  It runs in a block, at CHECK_AT.  The CRC of each sector goes to the computer, which has
 ; the right one.  The sectors are in any order, and it ends after three turns.  The first byte that it sends has bit 7, which an answer never has.
-; The first sync mark after a sector's data has to have a right header after it.  If it hasn't, the write went over that header.  On a fast motor that mark can be
-; too early or too short to be seen after the data has been read.  The data is then left out on the next turn, and there is time for the mark.  Until its header
-; has been seen a sector's CRC is wrong, and the sector stays in M_MASK
+; The first sync mark after a sector's data has to have a right header after it.  If it hasn't, the write can have gone over that header.  It was wrong before if its
+; mark is there: on a track that has its sectors in order there are two marks for each sector up to the next right header.  On a fast motor a mark can be too early or too short to be seen after the data
+; has been read.  The data is then left out on the next turn, and there is time for the mark.  Until the marks have been counted a sector's CRC is wrong, and the
+; sector stays in M_MASK
 ; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
 .include "drive.inc"
 .import job_done, next_header, next_found, sync, looking, send
 FOUND   = LAST                  ; what A_SYNC is if the next header is after the next sync mark
-PLACE   = VALUE                 ; in RESULTS - 5, of the sector whose data was passed last
+BEFORE  = UNREAD + 3            ; that sector
+PLACE   = VALUE                 ; in RESULTS, of the sector whose data was passed last
 ITS_BIT = DIFFER                ; and in M_MASK
 ITS_BYTE = COUNT
 THIS    = CNT                   ; the byte in M_MASK of the sector under the head
@@ -17,18 +19,19 @@ UNREAD  = $FA                   ; 3, the sectors whose data hasn't been read
 start:
     lda M_MASK, x               ; the last two aren't used
     sta UNREAD, x
-    lda #$FF
-    sta S, x
     dex
     bpl start
     stx FOUND
-    bmi each                    ; always taken
-here:                           ; from a header's 8th byte to its data's first there are 404 cycles on a motor 3% fast, so the rest of the work is in settle
-    lda TMP
+    lda #$80                    ; no sector comes after it
+    sta BEFORE
+    bne each                    ; always taken
+here:                           ; A = TMP.  From a header's 8th byte to its data's first there are 404 cycles on a motor 3% fast, so the rest of the work is in settle
     and M_MASK, x
     bne wanted
     jsr settle
     dec FOUND                   ; past, so never in its place
+    sec
+    ror BEFORE
     lda M_MASK
     ora M_MASK + 1
     ora M_MASK + 2
@@ -81,15 +84,16 @@ byte:
     rol a
     sta S + 1
     jsr settle
-    ldy #$FB
-    dec S                       ; wrong until its header has been seen
+    tay
+    ldx #$FB
+    dec S                       ; wrong until the marks have been counted
 result:
-    lda .loword(S - $FB), y
-    sta RESULTS - 5, x
+    lda <(S - $FB), x
+    sta RESULTS, y
     lda #$FF
-    sta .loword(S - $FB), y
-    inx
+    sta <(S - $FB), x
     iny
+    inx
     bne result
     beq the_mark                ; always taken
 only_header:
@@ -99,14 +103,25 @@ the_mark:
     jsr looking                 ; sync started the limit
     bcs hop
     jsr next_found
-    jmp one
-; settle: the CRC of the sector before is right if the header is in its place.  Then the same for this one, with X = PLACE
+    bne one                     ; always taken: each way out of it has Z clear
+; settle: the CRC of the sector before is right if the header is in its place.  Then the same for this one, with A = PLACE
 settle:
-    lda FOUND
-    cmp A_SYNC
+    lda A_SYNC
+    sec
+    sbc FOUND
+    beq its_place
+    lsr a                       ; the sectors between the two, from two marks each
+    bcs not_there
+    sec
+    adc BEFORE
+    cmp LEFT
+    beq its_place
+    sbc M_SECTORS               ; past the start of the track they begin at 0 again
+    cmp LEFT
     bne not_there
+its_place:
     ldx PLACE
-    inc RESULTS - 5, x
+    inc RESULTS, x
     ldx ITS_BYTE
     lda ITS_BIT
     eor M_MASK, x
@@ -120,12 +135,11 @@ not_there:
     lda TMP
     sta ITS_BIT
     lda LEFT
+    sta BEFORE
     asl a
     asl a
     adc LEFT
-    adc #5
     sta PLACE
-    tax
     rts
 end_k:
-.assert end_k - CHECK_AT <= 200, lderror, "The check part is longer than CHECK_FIVES"
+.assert end_k - CHECK_AT <= 220, lderror, "The check part is longer than CHECK_FIVES"

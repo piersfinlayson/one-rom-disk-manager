@@ -9,3 +9,8 @@ CONFIG_CBM_ZP_BASE = $C0
 
 ; dos_compare isn't used.
 CONFIG_CBM_NO_COMPARE = 1
+
+; Space's row, which KEY_LOOK in ../cbm-8bit/bus_defs.s reads, and dm_display.s's key_seen
+CONFIG_KEY_PORT     = $912F
+CONFIG_KEY_ROW      = %00000001
+CONFIG_KEY_SEEN     = $2C

@@ -21,6 +21,7 @@
 # other runs have a 2031.
 # PET_STEPS is the first and last step speed tries, "1 20" by default.
 # PET_LIMIT is the seconds of real time before a run is stopped, 100 by default.
+# MAME is the MAME program to run, mame by default.
 #
 # Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
 
@@ -32,6 +33,7 @@ build="$here/../build"
 [ -d "$1" ] || { echo "$1: not a directory" >&2; exit 1; }
 roms=$(cd "$1" && pwd)
 shift
+: "${MAME:=mame}"
 : "${PET_MACHINE:=pet2001n32}"
 : "${PET_SOCKET:=9000}"
 : "${PET_RAM:=}"
@@ -100,10 +102,10 @@ for PET_RUN in "$@"; do
     esac
     export PET_DRIVE PET_DISK PET_DISK2
     [ -z "$PET_RAM" ] || set -- "$@" -ramsize "$PET_RAM"
-    SDL_VIDEODRIVER=dummy PET_SOCKET="0x$PET_SOCKET" nice -n 19 mame "$PET_MACHINE" "$@" -rompath "$roms" \
+    SDL_VIDEODRIVER=dummy TEST_LUA="$here/pet_test.lua" PET_SOCKET="0x$PET_SOCKET" nice -n 19 "$MAME" "$PET_MACHINE" "$@" -rompath "$roms" \
         -video "$PET_VIDEO" -window -nomaximize -sound none -skip_gameinfo -nothrottle -seconds_to_run 100000 \
         -cfg_directory "$work/cfg" -nvram_directory "$work/nvram" -snapshot_directory "$work" \
-        -autoboot_script "$here/pet_test.lua" > "$log" 2>&1 &
+        -autoboot_script "$here/../../test/boot.lua" > "$log" 2>&1 &
     pid=$!
     waited=0
     while kill -0 "$pid" 2>/dev/null; do

@@ -9,13 +9,17 @@ on:
       - 'LICENSE'
   workflow_dispatch:
 
+# The logs require a login and annotations don't.  So what can fail runs in .github/annotate.py or
+# .github/emulate.py, which write the lines that say why as annotations.
 jobs:
   build-amiga-disk-manager:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build vasm
+        shell: python3 .github/annotate.py Build-vasm 300 bash -eo pipefail {0}
         run: |
           curl -sSfL --retry 5 --retry-all-errors -o vasm.tar.gz https://github.com/piersfinlayson/one-rom-build-deps/releases/download/vasm-2.0f/vasm-2.0f.tar.gz
           echo "c84b2de1cbb87831795fe64a85c5d9a7002a766e3a7c30b0a2d7d5e99d878f49  vasm.tar.gz" | sha256sum -c -
@@ -25,10 +29,10 @@ jobs:
 
       - name: Build amiga-disk-manager
         working-directory: rom/amiga
-        run: make images
+        run: ../../.github/annotate.py "Build" 300 make images
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: amiga-disk-manager
           path: |
@@ -37,16 +41,16 @@ jobs:
 
   amiga-disk-manager-test:
     runs-on: ubuntu-latest
-    # The scripts limit emulated time, so they don't stop a MAME that freezes.
-    timeout-minutes: 60
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         rom_kb: [256, 512]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build vasm
+        shell: python3 .github/annotate.py Build-vasm 300 bash -eo pipefail {0}
         run: |
           curl -sSfL --retry 5 --retry-all-errors -o vasm.tar.gz https://github.com/piersfinlayson/one-rom-build-deps/releases/download/vasm-2.0f/vasm-2.0f.tar.gz
           echo "c84b2de1cbb87831795fe64a85c5d9a7002a766e3a7c30b0a2d7d5e99d878f49  vasm.tar.gz" | sha256sum -c -
@@ -55,6 +59,7 @@ jobs:
           echo "$PWD/vasm" >> "$GITHUB_PATH"
 
       - name: Install MAME
+        shell: python3 .github/annotate.py Install-MAME 300 bash -eo pipefail {0}
         run: |
           sudo apt-get update
           sudo apt-get install -y mame
@@ -63,13 +68,14 @@ jobs:
       # downloaded again only when their checksums in .github change.
       - name: Cache amiga-roms
         id: amiga-roms
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/amiga-roms
           key: amiga-roms-${{ hashFiles('.github/amiga-roms.sha1') }}
 
       - name: Fetch the keyboard ROM
         if: steps.amiga-roms.outputs.cache-hit != 'true'
+        shell: python3 .github/annotate.py Fetch-the-keyboard-ROM 300 bash -eo pipefail {0}
         run: |
           mkdir -p "$RUNNER_TEMP/amiga-roms"
           curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/amiga-roms/6570-036" \
@@ -79,33 +85,37 @@ jobs:
 
       - name: Build amiga-disk-manager ${{ matrix.rom_kb }}KB
         working-directory: rom/amiga
-        run: make ROM_KB=${{ matrix.rom_kb }}
+        run: ../../.github/annotate.py "Build" 300 make ROM_KB=${{ matrix.rom_kb }}
 
       - name: Run amiga-disk-manager ${{ matrix.rom_kb }}KB under MAME
         working-directory: rom/amiga
         env:
           RBCP_TARGET: ${{ matrix.rom_kb }}
+          MAME: ${{ github.workspace }}/.github/mame.py
+          MAME_LIMIT: 720
         run: |
           set -o pipefail
-          test/run.sh "$RUNNER_TEMP/amiga-roms" 2>&1 | tee "$RUNNER_TEMP/run.log"
-          grep -q "dirtied with" "$RUNNER_TEMP/run.log"
+          "$GITHUB_WORKSPACE/.github/annotate.py" "amiga-disk-manager ${{ matrix.rom_kb }}KB" 740 test/run.sh "$RUNNER_TEMP/amiga-roms" 2>&1 | tee "$RUNNER_TEMP/run.log"
+          grep -q "dirtied with" "$RUNNER_TEMP/run.log" || { echo "::error title=amiga-disk-manager::dirtied with isn't in the log"; exit 1; }
 
   build-c64-disk-manager:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install cc65
+        shell: python3 .github/annotate.py Install-cc65 300 bash -eo pipefail {0}
         run: |
           sudo apt-get update
           sudo apt-get install -y cc65
 
       - name: Build c64-disk-manager
         working-directory: rom/c64
-        run: make
+        run: ../../.github/annotate.py "Build" 300 make
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: c64-disk-manager
           path: |
@@ -115,20 +125,22 @@ jobs:
 
   build-vic20-disk-manager:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install cc65
+        shell: python3 .github/annotate.py Install-cc65 300 bash -eo pipefail {0}
         run: |
           sudo apt-get update
           sudo apt-get install -y cc65
 
       - name: Build vic20-disk-manager
         working-directory: rom/vic20
-        run: make
+        run: ../../.github/annotate.py "Build" 300 make
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: vic20-disk-manager
           path: |
@@ -140,67 +152,53 @@ jobs:
   # checkout doesn't keep the files' times.
   modules:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install cc65
+        shell: python3 .github/annotate.py Install-cc65 300 bash -eo pipefail {0}
         run: |
           sudo apt-get update
           sudo apt-get install -y cc65
 
       - name: Build the modules
-        run: make -B -C rom/modules
+        run: .github/annotate.py "Build the modules" 300 make -B -C rom/modules
 
       - name: Compare them with client/modules
         run: |
-          git status --short client/modules
-          test -z "$(git status --porcelain client/modules)"
+          changed=$(git status --porcelain client/modules)
+          test -z "$changed" || { echo "::error title=client/modules::Differs from the build:" $changed; exit 1; }
 
-  # Each leg is a machine, an image or a RAM expansion, and a drive.  The legs
-  # for cbm-8bit run the drive routines without a disk manager.  A leg without runs
-  # has the script's default.
+      - name: Test the 1581's drive code
+        env:
+          BITS: 4
+        run: .github/annotate.py "The 1581's drive code" 500 python3 -B rom/modules/helper1581/test/sim.py all
+
+  # The Commodore ROMs and drive routines in MAME.  .github/emulators.txt has the runs, and
+  # emulate.py shares them out.  CBM_JOBS is how many jobs the matrix has.
   cbm-disk-manager-test:
-    name: cbm-disk-manager-test (${{ matrix.dir }}, ${{ matrix.target }}${{ matrix.exp && format(', {0}', matrix.exp) || '' }}, ${{ matrix.drive }})
+    name: cbm-disk-manager-test (${{ matrix.job }})
     runs-on: ubuntu-latest
-    # The scripts limit emulated time, so they don't stop a MAME that freezes.
-    timeout-minutes: 60
+    timeout-minutes: 25
+    env:
+      CBM_JOBS: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { dir: c64, target: image1, drive: 1541, runs: session drives sectors order faults suspend image2 display states }
-          - { dir: c64, target: image1-pal, drive: 1541, runs: session drives sectors order faults suspend image2 display states }
-          - { dir: c64, target: combined, drive: 1541, runs: session drives sectors order faults suspend image2 display states }
-          - { dir: c64, target: combined, drive: 1541, runs: modules set helper helper_dos helper_set }
-          - { dir: c64, target: image1, drive: 1540 }
-          - { dir: c64, target: image1, drive: 1570 }
-          - { dir: c64, target: image1, drive: 1571, runs: session drives sectors order faults suspend sides }
-          - { dir: c64, target: image1, drive: 1581 }
-          - { dir: vic20, target: pal, exp: 3k, drive: 1541 }
-          - { dir: vic20, target: ntsc, exp: 8k, drive: 1541 }
-          - { dir: vic20, target: pal, exp: 8k, drive: 1541, runs: modules set helper helper_dos helper_set }
-          - { dir: vic20, target: pal, exp: 8k, drive: 1571, runs: room.3F room.24 }
-          - { dir: vic20, target: pal, exp: 16k, drive: 1541 }
-          - { dir: vic20, target: pal, exp: none, drive: 1541 }
-          - { dir: vic20, target: pal, exp: 3k, drive: 1540 }
-          - { dir: vic20, target: pal, exp: 3k, drive: 1570 }
-          - { dir: vic20, target: pal, exp: 3k, drive: 1571, runs: session drives sectors order faults suspend sides }
-          - { dir: vic20, target: pal, exp: 3k, drive: 1581 }
-          - { dir: cbm-8bit, target: c64, drive: 1541 }
-          - { dir: cbm-8bit, target: c64p, drive: 1541 }
-          - { dir: cbm-8bit, target: vic20, drive: 1541 }
-          - { dir: cbm-8bit, target: vic20p, drive: 1541 }
+        job: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install cc65 and MAME
+        shell: python3 .github/annotate.py Install-cc65-and-MAME 300 bash -eo pipefail {0}
         run: |
           sudo apt-get update
           sudo apt-get install -y cc65 mame
 
       - name: Cache cbm-roms
         id: cbm-roms
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/cbm-roms
           key: cbm-roms-${{ hashFiles('.github/cbm-roms.sha1') }}
@@ -208,6 +206,7 @@ jobs:
       # The 1540 and 1541 have two 8KB ROMs, and the source has both in one file.
       - name: Fetch the machine and drive ROMs
         if: steps.cbm-roms.outputs.cache-hit != 'true'
+        shell: python3 .github/annotate.py Fetch-the-ROMs 300 bash -eo pipefail {0}
         run: |
           roms="$RUNNER_TEMP/cbm-roms"
           mkdir -p "$roms"
@@ -233,23 +232,20 @@ jobs:
           cd "$roms"
           sha1sum -c "$GITHUB_WORKSPACE/.github/cbm-roms.sha1"
 
-      - name: Build ${{ matrix.dir }}
-        working-directory: rom/${{ matrix.dir }}
-        run: make
+      # cbm-8bit has the drive routines without a disk manager.
+      - name: Build the ROMs
+        run: |
+          for dir in c64 vic20 cbm-8bit; do
+              .github/annotate.py "Build $dir" 300 make -C rom/$dir
+          done
 
-      # MAME exits 0 even on an error screen, so run.sh reads each run's log.
-      - name: Run ${{ matrix.dir }} under MAME
-        working-directory: rom/${{ matrix.dir }}
-        env:
-          CBM_TARGET: ${{ matrix.target }}
-          CBM_EXP: ${{ matrix.exp }}
-          CBM_DRIVE: ${{ matrix.drive }}
-          CBM_RUNS: ${{ matrix.runs }}
-        run: test/run.sh "$RUNNER_TEMP/cbm-roms"
+      - name: Run the ROMs under MAME
+        run: .github/emulate.py ${{ matrix.job }} "$CBM_JOBS" "$RUNNER_TEMP/cbm-roms"
 
   client:
     name: client (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -258,7 +254,7 @@ jobs:
       run:
         working-directory: client
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy
@@ -279,27 +275,35 @@ jobs:
           if ($p.ExitCode -notin 0, 3010) { throw "msiexec exited with $($p.ExitCode)" }
 
       - name: Run clippy
-        run: cargo +stable clippy --locked --all-targets -- -D warnings
+        shell: bash
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" ../.github/annotate.py "clippy (${{ matrix.os }})" 400 cargo +stable clippy --locked --all-targets -- -D warnings
 
       - name: Run the tests
-        run: cargo +stable test --locked
+        shell: bash
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" ../.github/annotate.py "Tests (${{ matrix.os }})" 600 cargo +stable test --locked
 
   # The client's tests on GEOS disks, which plain cargo test leaves out.  GEOS is
   # copyrighted, so its files are never uploaded as an artifact.
   client-geos:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Cache geos
         id: geos
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/geos
           key: geos-${{ hashFiles('.github/geos.sha256') }}
 
       - name: Fetch the GEOS files
         if: steps.geos.outputs.cache-hit != 'true'
+        shell: python3 .github/annotate.py Fetch-the-GEOS-files 300 bash -eo pipefail {0}
         run: |
           geos="$RUNNER_TEMP/geos"
           base=https://bio.nic.funet.fi/pub/cbm/geos
@@ -319,6 +323,6 @@ jobs:
         working-directory: client
         run: |
           set -o pipefail
-          GEOS_DIR="$RUNNER_TEMP/geos" cargo +stable test --locked geos_ -- --ignored 2>&1 \
-              | tee "$RUNNER_TEMP/geos.log"
-          grep -q "3 passed; 0 failed" "$RUNNER_TEMP/geos.log"
+          GEOS_DIR="$RUNNER_TEMP/geos" "$GITHUB_WORKSPACE/.github/annotate.py" "GEOS tests" 400 \
+              cargo +stable test --locked geos_ -- --ignored 2>&1 | tee "$RUNNER_TEMP/geos.log"
+          grep -q "3 passed; 0 failed" "$RUNNER_TEMP/geos.log" || { echo "::error title=GEOS tests::3 tests have to pass"; exit 1; }

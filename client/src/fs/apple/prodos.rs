@@ -4,13 +4,14 @@
 //! file's entry has the place of its one block, of a block with the places of up to 256, or
 //! of one with the places of up to 128 of those.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, NaiveDate, Timelike};
 
-use super::{Attributes, BINARY, Catalog, DIRECTORY, Dos, Store, TEXT, already_exists, damaged, err, full, le16, not_found, pc, type_name};
+use super::{Attributes, BINARY, Catalog, DIRECTORY, Dos, SECTOR_SIZE, Store, TEXT, already_exists, damaged, err, full, le16, not_found, pc, type_name};
 use crate::fs::options::Typed;
 use crate::fs::pc::{Incoming, PcFile, To, ToPc};
 use crate::fs::{
@@ -238,13 +239,15 @@ impl Map {
 
 pub struct Files {
     store: Store,
+    /// Set by `end_loops`.
+    ending: bool,
 }
 
 /// The volume on a disk whose blocks are `dev`'s, or are each two sectors of a 5.25 inch
 /// disk.
 pub fn open(dev: Device) -> io::Result<Files> {
     let paired = dev.block_size() != BLOCK;
-    let files = Files { store: Store { dev, paired } };
+    let files = Files { store: Store { dev, paired }, ending: false };
     match is_root(&files.store.read(ROOT)?) {
         true => Ok(files),
         false => Err(damaged("the root directory")),
@@ -288,11 +291,25 @@ impl Files {
         let mut at = key;
         while at != 0 {
             stop::check()?;
-            if !seen.insert(at) || at >= self.total()?.max(ROOT + 1) {
+            if at >= self.total()?.max(ROOT + 1) {
                 return Err(damaged("the directory"));
+            }
+            if !seen.insert(at) {
+                if !self.ending {
+                    return Err(damaged("the directory"));
+                }
+                let last = *blocks.last().expect("the chain has the block it comes back to");
+                let mut b = self.store.read(last)?;
+                b[2..4].fill(0);
+                self.store.write_one(last, b)?;
+                break;
             }
             blocks.push(at);
             at = le16(&self.store.read(at)?, 2) as u32;
+        }
+        // A directory entry with no key block.
+        if blocks.is_empty() {
+            return Err(damaged("the directory"));
         }
         Ok(blocks)
     }
@@ -338,34 +355,44 @@ impl Files {
     }
 
     fn blocks(&self, slot: &Slot) -> io::Result<Blocks> {
+        match self.walk_blocks(slot)? {
+            (blocks, false) => Ok(blocks),
+            _ => Err(damaged("the file")),
+        }
+    }
+
+    /// The same, which leaves out the blocks that aren't on the disk, and whether there is one.
+    fn walk_blocks(&self, slot: &Slot) -> io::Result<(Blocks, bool)> {
         let count = (slot.end() as usize).div_ceil(BLOCK);
-        let bad = || damaged("the file");
         let total = self.total()?;
-        let check = |n: Option<u32>| n.map_or(Ok(None), |n| if n < total { Ok(Some(n)) } else { Err(bad()) });
+        let off = Cell::new(false);
+        let check = |n: Option<u32>| {
+            off.set(off.get() || n.is_some_and(|n| n >= total));
+            n.filter(|&n| n < total)
+        };
         let mut blocks = Blocks { index: Vec::new(), data: Vec::new() };
         let mut index = |key: Option<u32>, data: &mut Vec<Option<u32>>| -> io::Result<()> {
-            let Some(key) = check(key)? else {
+            let Some(key) = check(key) else {
                 data.resize(data.len() + PER_INDEX, None);
                 return Ok(());
             };
             blocks.index.push(key);
             let b = self.store.read(key)?;
-            (0..PER_INDEX).try_for_each(|n| {
-                data.push(check(indexed(&b, n))?);
-                Ok(())
-            })
+            data.extend((0..PER_INDEX).map(|n| check(indexed(&b, n))));
+            Ok(())
         };
         let mut data = Vec::new();
         match slot.storage() {
-            SEEDLING => data.push(check(Some(slot.key()))?),
+            SEEDLING => data.push(check(Some(slot.key()))),
             SAPLING => index(Some(slot.key()), &mut data)?,
             TREE => {
-                let master = check(Some(slot.key()))?.expect("a key");
-                let b = self.store.read(master)?;
-                for n in 0..count.div_ceil(PER_INDEX).min(PER_INDEX / 2) {
-                    index(indexed(&b, n), &mut data)?;
+                if let Some(master) = check(Some(slot.key())) {
+                    let b = self.store.read(master)?;
+                    for n in 0..count.div_ceil(PER_INDEX).min(PER_INDEX / 2) {
+                        index(indexed(&b, n), &mut data)?;
+                    }
+                    blocks.index.push(master);
                 }
-                blocks.index.push(master);
             }
             FORKED => return Err(err(io::ErrorKind::Unsupported, "has a resource fork, which isn't supported")),
             _ => return Err(err(io::ErrorKind::Unsupported, "is a Pascal area, which isn't supported")),
@@ -375,12 +402,69 @@ impl Files {
             data.pop();
         }
         blocks.data = data;
-        Ok(blocks)
+        Ok((blocks, off.get()))
     }
 
+    /// The blocks that are freed with a file. One with a link off the disk is damaged and can run
+    /// into another file, so none of its blocks that the volume still uses is freed. None is freed
+    /// if the volume can't all be read.
+    fn freed_with(&self, slot: &Slot) -> io::Result<Vec<u32>> {
+        let (b, damaged) = self.walk_blocks(slot)?;
+        let mut freed: Vec<u32> = b.index.into_iter().chain(b.data.into_iter().flatten()).collect();
+        if damaged {
+            match self.used_blocks(slot) {
+                Ok(used) => freed.retain(|n| !used.contains(n)),
+                Err(_) => freed.clear(),
+            }
+        }
+        Ok(freed)
+    }
+
+    /// The blocks of the boot code, the map, every directory and every file but `without`.
+    fn used_blocks(&self, without: &Slot) -> io::Result<HashSet<u32>> {
+        let root = self.store.read(ROOT)?;
+        let (map, total) = (le16(&root, FIRST_ENTRY + MAP) as u32, self.total()?);
+        let mut used: HashSet<u32> = (0..ROOT).chain(map..map + total.div_ceil(BLOCK as u32 * 8)).collect();
+        let mut dirs = vec![ROOT];
+        while let Some(key) = dirs.pop() {
+            if !used.insert(key) {
+                continue;
+            }
+            used.extend(self.chain(key)?);
+            for s in self.files(key)? {
+                if (s.block, s.n) == (without.block, without.n) {
+                    continue;
+                }
+                if s.storage() == SUBDIRECTORY {
+                    dirs.push(s.key());
+                } else {
+                    let (b, _) = self.walk_blocks(&s)?;
+                    used.extend(b.index.into_iter().chain(b.data.into_iter().flatten()));
+                }
+            }
+        }
+        Ok(used)
+    }
+
+    /// Writes an entry. On a 5.25 inch disk one of a block's entries is in both of its
+    /// sectors, and they can be written in either order. The entry isn't in use while they
+    /// differ.
     fn write_slot(&self, slot: &Slot) -> io::Result<()> {
         let mut b = self.store.read(slot.block)?;
-        b[slot.at()..slot.at() + ENTRY].copy_from_slice(&slot.entry);
+        let (at, end) = (slot.at(), slot.at() + ENTRY);
+        let split = self.store.paired
+            && (at + 1..end).contains(&SECTOR_SIZE)
+            && b[at..SECTOR_SIZE] != slot.entry[..SECTOR_SIZE - at]
+            && b[SECTOR_SIZE..end] != slot.entry[SECTOR_SIZE - at..];
+        if split {
+            if b[at] != 0 {
+                b[at] = 0;
+                self.store.write_one(slot.block, b.clone())?;
+            }
+            b[SECTOR_SIZE..end].copy_from_slice(&slot.entry[SECTOR_SIZE - at..]);
+            self.store.write_one(slot.block, b.clone())?;
+        }
+        b[at..end].copy_from_slice(&slot.entry);
         self.store.write_one(slot.block, b)
     }
 
@@ -435,10 +519,7 @@ impl Files {
     fn remove(&self, slot: &Slot, key: u32) -> io::Result<()> {
         let blocks: Vec<u32> = match slot.storage() {
             SUBDIRECTORY => self.chain(slot.key())?,
-            _ => {
-                let b = self.blocks(slot)?;
-                b.index.into_iter().chain(b.data.into_iter().flatten()).collect()
-            }
+            _ => self.freed_with(slot)?,
         };
         let mut s = slot.clone();
         s.entry[0] = 0;
@@ -497,6 +578,14 @@ impl Filesystem for Files {
             return Ok(Entry { name: String::new(), kind: Kind::Dir, size: 0, attributes });
         }
         Ok(self.find(path)?.to_entry())
+    }
+
+    fn end_loops(&mut self, on: bool) {
+        self.ending = on;
+    }
+
+    fn directory_id(&mut self, dir: &[&str]) -> io::Result<u32> {
+        self.directory(dir)
     }
 
     fn list(&mut self, dir: &[&str]) -> io::Result<Vec<Entry>> {
@@ -627,7 +716,7 @@ impl Filesystem for Files {
         };
 
         let old = match self.find_in(key, &name) {
-            Ok(s) => Some((self.blocks(&s)?, s)),
+            Ok(s) => Some((self.freed_with(&s)?, s)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
@@ -688,7 +777,7 @@ impl Filesystem for Files {
         Self::describe(&mut slot, &a, first, stored + indexes, end, key);
         self.write_slot(&slot)?;
         match old {
-            Some((b, _)) => self.release(b.index.into_iter().chain(b.data.into_iter().flatten())),
+            Some((freed, _)) => self.release(freed),
             None => self.count(key, 1),
         }
     }

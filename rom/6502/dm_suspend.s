@@ -100,7 +100,6 @@ susp_offset:    .res 2          ; the instruction location in the image
 susp_at:        .res 2          ; and its address
 susp_len:       .res 1          ; its length
 susp_restore_len: .res 1        ; susp_len, or 0
-susp_seen:      .res 1          ; set once a resume instruction has failed
 
 ; ---------------------------------------------------------------------------
 .ifdef CONFIG_DM_SLOTS
@@ -121,6 +120,7 @@ susp_values:    .res 3 * SUSP_VALUE_MAX
                 .res CONFIG_MODULE_VARIABLES_MORE
 .endif
 module_variables_end:
+susp_seen:      .res 1          ; set once a resume instruction has failed
 
 ; ---------------------------------------------------------------------------
 .segment "IMG2CODE"

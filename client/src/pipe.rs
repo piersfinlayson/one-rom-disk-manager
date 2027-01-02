@@ -5,9 +5,10 @@ use crate::system::{Disks, Machine};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+#[cfg(not(all(test, unix)))]
+use std::{sync::Mutex, thread, time::Instant};
 
 use serialport::SerialPort;
 
@@ -19,6 +20,8 @@ use crate::drive;
 use crate::fs::cbm;
 use crate::layout::{self, apple, commodore, Access, HARD_DISK_SECTOR, Layout, Run, Track};
 use crate::modules::{self, Job};
+#[cfg(all(test, unix))]
+use crate::sim::clock::{Instant, Mutex, thread};
 use crate::{stop, text};
 
 const VERSION: [u8; 2] = [1, 0];
@@ -386,6 +389,8 @@ struct Link {
     has_modules: bool,
     /// CYLINDERS of each drive that has been identified in this session, by its handle.
     identified: BTreeMap<u8, u16>,
+    /// MODEL of each drive that a job has used in this session.
+    models: BTreeSet<String>,
 }
 
 impl Link {
@@ -406,6 +411,7 @@ impl Link {
             ended: Arc::default(),
             machine: Machine::default(),
             max_data: 0,
+            models: BTreeSet::new(),
             drives: None,
             media_changed: BTreeSet::new(),
             warned: false,
@@ -525,14 +531,17 @@ impl Link {
     }
 
     /// Loads the modules that `job` on a drive uses, if the ROM has modules.
+    /// A module of another drive that the command uses stays, if there is room for both.
     fn load_modules(&mut self, job: Job, drive: &Drive, model: &str) -> io::Result<()> {
         let Some(system) = self.machine.system().filter(|_| self.has_modules) else { return Ok(()) };
         let Some(name) = self.machine.modules() else { return Ok(()) };
+        self.models.insert(model.to_string());
+        let models = self.models.clone();
         let wanted = modules::Wanted {
             system: name,
             shares_ram: system.shares_ram,
             job,
-            model,
+            models: &models.iter().map(|m| &m[..]).collect::<Vec<_>>(),
             drive: &drive.name,
             command: modules::command(),
         };
@@ -973,7 +982,7 @@ pub enum Reason {
 }
 
 /// The session the client opened, kept open until `bye` closes it.
-static OPEN: Mutex<Option<Arc<Mutex<Link>>>> = Mutex::new(None);
+static OPEN: std::sync::Mutex<Option<Arc<Mutex<Link>>>> = std::sync::Mutex::new(None);
 
 /// Closes the session the client opened, if there is one and it is still open, and
 /// the port. `message` is cut to 40 characters and made ASCII.
@@ -1187,7 +1196,6 @@ impl Connection {
             drive,
             sectors: id.sectors,
             sector_size: id.sector_size,
-            max_data: link.max_data,
             layout: id.layout,
             model: None,
             cylinders,
@@ -1304,7 +1312,6 @@ pub struct PipeBackend {
     drive: Drive,
     sectors: u64,
     sector_size: usize,
-    max_data: usize,
     /// The layout of the disk in a floppy drive.
     layout: Option<Layout>,
     /// The model of a Commodore drive. None for one that isn't one of the
@@ -1670,6 +1677,12 @@ impl PipeBackend {
         self.drive.has_own_code(self.cylinders) && side
     }
 
+    /// `run` in the parts that a drive reads or writes at once, if a request doesn't have a whole track.
+    fn by_side(&self, track: &Track, run: Run, max: u32) -> Vec<Run> {
+        let side = modules::side(&self.product).filter(|_| max < track.sectors);
+        side.map_or_else(|| vec![run], |side| split(run, side))
+    }
+
     fn is_disk_ii(&self) -> bool {
         self.layout.as_ref().is_some_and(|l| [apple::SIXTEEN, apple::THIRTEEN].contains(&l.kind))
     }
@@ -1713,14 +1726,13 @@ impl PipeBackend {
     }
 
     /// Writes `buf` to consecutive sectors, without a FLUSH.
-    /// Loads what `job` uses, before its first request. MAX_DATA and CYLINDERS can change.
+    /// Loads what `job` uses, before its first request. CYLINDERS can change.
     fn prepare(&mut self, job: Job) -> io::Result<()> {
         if self.jobs.contains(&job) {
             return Ok(());
         }
         let mut link = self.link.lock().unwrap();
         link.load_modules(job, &self.drive, &self.product)?;
-        self.max_data = link.max_data;
         self.cylinders = link.identified.get(&self.drive.handle).copied().unwrap_or(self.cylinders);
         self.jobs.push(job);
         Ok(())
@@ -1860,7 +1872,37 @@ impl PipeBackend {
         if self.drive.supports(FLUSH) {
             self.send(FLUSH, &[self.drive.handle, 0, 0, 0], 0, None)?;
         }
-        Ok(())
+        if self.drive.has_own_code(self.cylinders) {
+            return Ok(());
+        }
+        self.write_side()
+    }
+
+    /// Has a drive write the side of a track that its DOS keeps in memory. It does so by itself only once the bus
+    /// has been quiet for a while, and a reset of the drive loses it.
+    fn write_side(&mut self) -> io::Result<()> {
+        // Job 7's place in the DOS's job queue, and the job that writes the side.
+        const JOB: [u8; 3] = [0x09, 0, 1];
+        const WRITE_SIDE: u8 = 0xA2;
+        const LIMIT: Duration = Duration::from_secs(20);
+        if modules::side(&self.product).is_none() {
+            return Ok(());
+        }
+        self.drive_command(&[b"M-W", &JOB[..], &[WRITE_SIDE]].concat(), LIMIT)?;
+        let mut result = WRITE_SIDE;
+        for _ in 0..100 {
+            let reply = self.drive_command(&[b"M-R", &JOB[..]].concat(), LIMIT)?;
+            // A 0 can be left out before the carriage return.
+            result = if reply.len() > 1 { reply[0] } else { 0 };
+            if result < 0x80 {
+                break;
+            }
+        }
+        match result {
+            0 | 1 => Ok(()),
+            8 => Err(io::Error::other(format!("{}: write failed: 26,WRITE PROTECT ON", self.drive.name))),
+            _ => Err(io::Error::other(format!("{}: write failed: 25,WRITE ERROR", self.drive.name))),
+        }
     }
 }
 
@@ -2025,6 +2067,15 @@ fn identify(link: &mut Link, drive: &Drive) -> io::Result<Identity> {
     })
 }
 
+/// `run` in parts that don't go over a multiple of `size`.
+fn split(run: Run, size: u32) -> Vec<Run> {
+    let end = run.first + run.count;
+    (run.first / size..end.div_ceil(size))
+        .map(|n| (run.first.max(n * size), end.min((n + 1) * size)))
+        .map(|(first, end)| Run { first, count: end - first })
+        .collect()
+}
+
 impl Backend for PipeBackend {
     fn source(&self) -> String {
         self.drive.name.clone()
@@ -2039,7 +2090,8 @@ impl Backend for PipeBackend {
     }
 
     fn max_sectors(&self) -> u32 {
-        let max = (self.max_data / self.sector_size) as u32;
+        // A module for another drive can have changed it.
+        let max = (self.link.lock().unwrap().max_data / self.sector_size) as u32;
         self.layout.as_ref().map_or(max, |l| max.min(l.longest_track()))
     }
 
@@ -2082,7 +2134,10 @@ impl Backend for PipeBackend {
                 continue;
             }
             let own_code = self.has_own_code(track, Access::Write);
-            for run in track.requests_of(&wanted, self.max_sectors(), Access::Write, own_code) {
+            let max = self.max_sectors();
+            let sides = self.by_side(track, track.all(), max);
+            let on_side = |r: &Run| wanted.iter().copied().filter(|s| (r.first..r.first + r.count).contains(s)).collect::<Vec<_>>();
+            for run in sides.iter().flat_map(|r| track.requests_of(&on_side(r), max, Access::Write, own_code)) {
                 let first = track.first + run.first as u64;
                 let data: Vec<&[u8]> = (first..first + run.count as u64).map(|n| sectors[&n]).collect();
                 self.write_checked(first, &data.concat())?;
@@ -2193,7 +2248,8 @@ impl Backend for PipeBackend {
     }
 
     fn requests_for(&self, track: &Track, run: Run, access: Access) -> Vec<Run> {
-        track.requests(run, self.max_sectors(), access, self.has_own_code(track, access))
+        let (max, own_code) = (self.max_sectors(), self.has_own_code(track, access));
+        self.by_side(track, run, max).into_iter().flat_map(|run| track.requests(run, max, access, own_code)).collect()
     }
 
     fn sets_for(&mut self, track: &Track, sectors: &[u32], access: Access) -> io::Result<Option<Vec<Vec<u32>>>> {
@@ -2339,10 +2395,14 @@ impl Backend for PipeBackend {
         let p = command_payload(self.drive.handle, command, timeout);
         let r = self.send_once(DRIVE_COMMAND, &p, 4, None)?;
         let len = u16::from_be_bytes([r[0], r[1]]) as usize;
-        match r.get(4..4 + len) {
-            Some(reply) => Ok(reply.to_vec()),
-            None => Err(too_short(DRIVE_COMMAND, r.len(), 4 + len)),
+        let Some(reply) = r.get(4..4 + len).map(<[u8]>::to_vec) else {
+            return Err(too_short(DRIVE_COMMAND, r.len(), 4 + len));
+        };
+        // Format, scratch, validate, rename and copy.
+        if matches!(command.first(), Some(b'N' | b'S' | b'V' | b'R' | b'C')) {
+            self.write_side()?;
         }
+        Ok(reply)
     }
 }
 
@@ -2486,7 +2546,12 @@ pub(crate) mod tests {
             .join(name)
     }
 
+    /// Writes the image file `name`, which only one test can use because the tests run together.
     fn image(name: &str, sectors: usize) -> PathBuf {
+        static USERS: std::sync::Mutex<BTreeMap<String, Option<String>>> = std::sync::Mutex::new(BTreeMap::new());
+        let test = std::thread::current().name().map(String::from);
+        let user = USERS.lock().unwrap().entry(name.into()).or_insert_with(|| test.clone()).clone();
+        assert_eq!(user, test, "another test uses {name}");
         let path = image_path(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let bytes: Vec<u8> = (0..sectors * HARD_DISK_SECTOR)
@@ -2501,9 +2566,26 @@ pub(crate) mod tests {
     pub(crate) fn sim(
         name: &str,
         cfg: impl FnOnce(&mut Config),
+        script: impl FnMut(&Request) -> Vec<Action> + Send + 'static,
+    ) -> (Box<dyn SerialPort>, Setup) {
+        serve(sim::pair(), name, cfg, script)
+    }
+
+    /// As `sim`, on a clock that only the test and the simulator move.
+    fn timed(
+        name: &str,
+        cfg: impl FnOnce(&mut Config),
+        script: impl FnMut(&Request) -> Vec<Action> + Send + 'static,
+    ) -> (Box<dyn SerialPort>, Setup) {
+        serve(sim::clock::pair(), name, cfg, script)
+    }
+
+    fn serve(
+        (sim_end, client_end): (impl SerialPort + 'static, impl SerialPort + 'static),
+        name: &str,
+        cfg: impl FnOnce(&mut Config),
         mut script: impl FnMut(&Request) -> Vec<Action> + Send + 'static,
     ) -> (Box<dyn SerialPort>, Setup) {
-        let (sim_end, client_end) = sim::pair();
         let path = image(name, 2048);
         let seen: Seen = Arc::default();
         let log = seen.clone();
@@ -2540,7 +2622,7 @@ pub(crate) mod tests {
         name: &str,
         script: impl FnMut(&Request) -> Vec<Action> + Send + 'static,
     ) -> (PipeBackend, Setup) {
-        let (port, s) = sim(name, |_| {}, script);
+        let (port, s) = timed(name, |_| {}, script);
         (PipeBackend::start(port, "hd0").unwrap(), s)
     }
 
@@ -2582,6 +2664,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn requests_end_with_a_side() {
+        let of = |first, count| split(Run { first, count }, 20).iter().map(|r| (r.first, r.count)).collect::<Vec<_>>();
+        assert_eq!(of(0, 40), [(0, 20), (20, 20)]);
+        assert_eq!(of(5, 30), [(5, 15), (20, 15)]);
+        assert_eq!(of(19, 1), [(19, 1)]);
+        assert_eq!(of(20, 20), [(20, 20)]);
+        assert_eq!(modules::side("73,COPYRIGHT CBM DOS V10 1581,00,00"), Some(20));
+        assert_eq!(modules::side("73,CBM DOS V2.6 1541,00,00"), None);
+    }
+
+    #[test]
     fn every_command_in_a_session() {
         let (mut b, s) = start("cmds.img", |_| vec![]);
         assert_eq!(b.sector_count(), 2048);
@@ -2606,13 +2699,13 @@ pub(crate) mod tests {
 
     #[test]
     fn drive_names_match_regardless_of_case() {
-        let (port, _) = sim("case.img", |_| {}, |_| vec![]);
+        let (port, _) = timed("case.img", |_| {}, |_| vec![]);
         assert_eq!(PipeBackend::start(port, "Hd0").unwrap().name(), "HD0");
     }
 
     #[test]
     fn a_drive_of_an_unknown_type_is_read_and_written_by_lba() {
-        let (port, s) = sim("kind.img", |c| c.ide_type = 0x7E, |_| vec![]);
+        let (port, s) = timed("kind.img", |c| c.ide_type = 0x7E, |_| vec![]);
         let mut b = PipeBackend::start(port, "hd0").unwrap();
         assert!(b.floppy().is_none());
         let mut buf = vec![0u8; 4 * HARD_DISK_SECTOR];
@@ -2631,7 +2724,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_later_major_version_fails() {
-        let (port, _) = sim("ver.img", |c| c.version = [2, 0], |_| vec![]);
+        let (port, _) = timed("ver.img", |c| c.version = [2, 0], |_| vec![]);
         let e = PipeBackend::start(port, "hd0").err().unwrap();
         assert_eq!(
             e.to_string(),
@@ -2641,7 +2734,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_earlier_major_version_fails() {
-        let (port, _) = sim("ver0.img", |c| c.version = [0, 9], |_| vec![]);
+        let (port, _) = timed("ver0.img", |c| c.version = [0, 9], |_| vec![]);
         let e = PipeBackend::start(port, "hd0").err().unwrap();
         assert_eq!(
             e.to_string(),
@@ -2653,20 +2746,20 @@ pub(crate) mod tests {
     /// other failed HELLO.
     #[test]
     fn bad_version_without_a_version_fails() {
-        let (port, _) = sim("ver1.img", |_| {}, every(HELLO, Action::Status(BAD_VERSION)));
+        let (port, _) = timed("ver1.img", |_| {}, every(HELLO, Action::Status(BAD_VERSION)));
         let e = PipeBackend::start(port, "hd0").err().unwrap();
         assert_eq!(e.to_string(), "Disk Manager protocol error: HELLO rejected with BAD_VERSION");
     }
 
     #[test]
     fn a_later_minor_version_works() {
-        let (port, _) = sim("minor.img", |c| c.version = [1, 7], |_| vec![]);
+        let (port, _) = timed("minor.img", |c| c.version = [1, 7], |_| vec![]);
         PipeBackend::start(port, "hd0").unwrap();
     }
 
     #[test]
     fn a_drive_of_an_unknown_addressing_is_not_used() {
-        let (port, s) = sim("addressing.img", |c| c.ide_addressing = 0x03, |_| vec![]);
+        let (port, s) = timed("addressing.img", |c| c.ide_addressing = 0x03, |_| vec![]);
         let e = PipeBackend::start(port, "hd0").err().unwrap();
         assert_eq!(e.to_string(), format!("HD0: or-dm {CLIENT_VERSION} is too old for this drive. Update or-dm."));
         assert_eq!(count(&s, IDENTIFY), 0);
@@ -2674,7 +2767,7 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_drive_fails() {
-        let (port, _) = sim("hd1.img", |_| {}, |_| vec![]);
+        let (port, _) = timed("hd1.img", |_| {}, |_| vec![]);
         let e = PipeBackend::start(port, "hd1").err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert_eq!(e.to_string(), "HD1: not detected\nDetected drives: HD0");
@@ -2682,7 +2775,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hello_is_retransmitted_until_a_response_arrives() {
-        let (port, s) = sim(
+        let (port, s) = timed(
             "hello.img",
             |_| {},
             |r| {
@@ -2788,7 +2881,7 @@ pub(crate) mod tests {
 
     #[test]
     fn progress_reports_the_sectors_done() {
-        let (mut port, _) = sim(
+        let (mut port, _) = timed(
             "progress-done.img",
             |c| c.poll = Duration::from_millis(500),
             first(WRITE_TEST_PATTERN, Action::Delay(Duration::from_millis(2200))),
@@ -2812,7 +2905,7 @@ pub(crate) mod tests {
         let adf = image("idle-df0.adf", 1760);
         let floppies: sim::Floppies = Arc::default();
         let fl = floppies.clone();
-        let (mut port, _) = sim(
+        let (mut port, _) = timed(
             "idle-hd0.img",
             move |c| {
                 c.t_session = Duration::from_millis(800);
@@ -2836,7 +2929,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_command_longer_than_t_resp_without_progress_is_retransmitted() {
-        let (port, s) = sim(
+        let (port, s) = timed(
             "no-progress.img",
             |c| c.poll = Duration::from_secs(60),
             first(READ, Action::Delay(Duration::from_secs(12))),
@@ -2849,10 +2942,8 @@ pub(crate) mod tests {
         b.read(4, &mut buf).unwrap();
         assert_eq!(buf, file_sectors(&s, 4, 1));
         let reads: Vec<u16> = s.seen.lock().unwrap().iter().filter(|r| r.0 == READ).map(|r| r.1).collect();
-        // Whether a retransmission also exceeds T_SEND while the simulator
-        // isn't reading depends on how the pseudo-terminal reports its
-        // output queue.
-        assert!(reads.len() >= 3 && reads[..reads.len() - 1].iter().all(|&q| q == reads[0]), "{reads:?}");
+        let (first, next) = (reads[0], reads[0].wrapping_add(1));
+        assert_eq!(reads, [first, first, first, next]);
     }
 
     /// A notification frame.
@@ -2939,9 +3030,11 @@ pub(crate) mod tests {
         let (b, s) = start("reset-idle.img", every(NOP, Action::Reset));
         let ended = b.ended();
         let t = Instant::now();
-        let reason = ended.wait();
-        assert_eq!(reason, "Lost connection to the Amiga. Try again.");
+        while ended.reason().is_none() && t.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(ended.wait(), "Lost connection to the Amiga. Try again.");
         assert_eq!(count(&s, HELLO), 1);
     }
 
@@ -3062,7 +3155,7 @@ pub(crate) mod tests {
     fn stale_partial_frame_is_dropped_after_t_payload() {
         let mut stale = sim::encode(0x84, 0x0000, 0, &[0x11; 4096]);
         stale.truncate(1000);
-        let (port, _) = sim(
+        let (port, _) = timed(
             "stale.img",
             |_| {},
             move |r| {
@@ -3084,7 +3177,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dropped_byte_at_amiga_rate() {
-        let (port, s) = sim(
+        let (port, s) = timed(
             "rate.img",
             |c| {
                 c.tx_byte = Duration::from_micros(80);
@@ -3101,7 +3194,7 @@ pub(crate) mod tests {
 
     #[test]
     fn random_faults_are_recovered() {
-        let (port, s) = sim(
+        let (port, s) = timed(
             "rand.img",
             |c| {
                 c.tx_byte = Duration::from_micros(10);
@@ -3227,7 +3320,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_discards_a_request_failing_pcrc_without_searching_it() {
-        let (mut port, s) = sim("amiga-pcrc.img", |_| {}, |_| vec![]);
+        let (mut port, s) = timed("amiga-pcrc.img", |_| {}, |_| vec![]);
         assert_eq!(exchange(&mut port, &hello(1), WAIT), [(HELLO | RESPONSE, 1, OK)]);
         let mut data = vec![0u8; HARD_DISK_SECTOR];
         let nop = frame::encode(NOP, 3, 0, &[]);
@@ -3246,7 +3339,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_skips_a_request_too_long_to_receive() {
-        let (mut port, s) = sim("amiga-len.img", |c| c.max_data = HARD_DISK_SECTOR, |_| vec![]);
+        let (mut port, s) = timed("amiga-len.img", |c| c.max_data = HARD_DISK_SECTOR, |_| vec![]);
         assert_eq!(exchange(&mut port, &hello(1), WAIT), [(HELLO | RESPONSE, 1, OK)]);
         let mut data = vec![0u8; 2 * HARD_DISK_SECTOR];
         let nop = frame::encode(NOP, 3, 0, &[]);
@@ -3263,7 +3356,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_answers_a_request_too_long_with_the_header_status() {
-        let (mut port, s) = sim("amiga-len-status.img", |c| c.max_data = HARD_DISK_SECTOR, |_| vec![]);
+        let (mut port, s) = timed("amiga-len-status.img", |c| c.max_data = HARD_DISK_SECTOR, |_| vec![]);
         let long = |mt: u8, seq: u16| frame::encode(mt, seq, 0, &[0; 2 * HARD_DISK_SECTOR + 16]);
         let mut check = checker(&mut port);
         check(long(WRITE, 1), NO_SESSION);
@@ -3279,7 +3372,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_drops_a_frame_that_isnt_a_request() {
-        let (mut port, s) = sim("amiga-not-request.img", |_| {}, |_| vec![]);
+        let (mut port, s) = timed("amiga-not-request.img", |_| {}, |_| vec![]);
         assert_eq!(exchange(&mut port, &hello(1), WAIT), [(HELLO | RESPONSE, 1, OK)]);
         for mt in [0x00, 0x7F, NOP | RESPONSE, NOTIFICATION] {
             assert_eq!(exchange(&mut port, &frame::encode(mt, 2, 0, &[]), WAIT), [], "{mt:#04x}");
@@ -3372,7 +3465,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_closes_the_session_on_bye() {
-        let (mut port, _) = sim("amiga-bye.img", |_| {}, |_| vec![]);
+        let (mut port, _) = timed("amiga-bye.img", |_| {}, |_| vec![]);
         let mut check = checker(&mut port);
         let bye = |seq| frame::encode(BYE, seq, 0, &[FINISHED; 44]);
         check(bye(1), OK);
@@ -3385,8 +3478,9 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_closes_an_idle_session() {
-        let t_session = Duration::from_secs(2);
-        let (mut port, _) = sim("amiga-idle.img", |c| c.t_session = t_session, |_| vec![]);
+        // The gaps between a frame's bytes are shorter than T_IDLE.
+        let t_session = Duration::from_millis(1500);
+        let (mut port, _) = timed("amiga-idle.img", |c| c.t_session = t_session, |_| vec![]);
         assert_eq!(exchange(&mut port, &hello(1), WAIT), [(HELLO | RESPONSE, 1, OK)]);
         let nop = frame::encode(NOP, 2, 0, &[]);
         thread::sleep(t_session / 2);
@@ -3405,7 +3499,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_sends_the_first_status_that_applies() {
-        let (mut port, _) = sim("amiga-order.img", |_| {}, |_| vec![]);
+        let (mut port, _) = timed("amiga-order.img", |_| {}, |_| vec![]);
         let mut check = checker(&mut port);
         check(frame::encode(0x40, 1, 0, &[]), UNKNOWN_COMMAND);
         check(rw(READ, 2, 0, 1, 0, &[]), NO_SESSION);
@@ -3442,7 +3536,7 @@ pub(crate) mod tests {
     #[test]
     fn a_slow_vic_20_is_reported_once() {
         let open = |machine: &'static str, slow_reason: u8| {
-            let (port, _) = sim(
+            let (port, _) = timed(
                 "slow.img",
                 |c| {
                     c.machine = machine;
@@ -3476,7 +3570,7 @@ pub(crate) mod tests {
     /// modules.
     #[test]
     fn a_rom_without_modules_is_sent_no_module() {
-        let (port, s) = sim(
+        let (port, s) = timed(
             "c64-no-modules.img",
             |c| {
                 c.drives = [None, None];
@@ -3501,7 +3595,7 @@ pub(crate) mod tests {
     fn requests_have_several_sectors_once_a_module_writes() {
         let commodores: Arc<Mutex<Option<sim::Commodores>>> = Arc::default();
         let kept = commodores.clone();
-        let (port, _) = sim(
+        let (port, _) = timed(
             "c64-module-writes.img",
             |c| {
                 c.drives = [None, None];
@@ -3527,7 +3621,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_format_track_has_an_id() {
-        let (mut port, _) = sim(
+        let (mut port, _) = timed(
             "amiga-format-track.img",
             |c| c.floppies.lock().unwrap()[0] = Some(sim::Floppy { disk: Some(blank("amiga-format-track.adf")), ..Default::default() }),
             |_| vec![],
@@ -3543,7 +3637,7 @@ pub(crate) mod tests {
     /// drive's DOS does for WRITE_TEST_PATTERN.
     #[test]
     fn a_1541_verifies_a_track_the_disk_does_not_have() {
-        let (mut port, _) = sim(
+        let (mut port, _) = timed(
             "c64-verify.img",
             |c| {
                 c.drives = [None, None];
@@ -3586,7 +3680,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_resends_the_kept_response_for_a_retransmission() {
-        let (mut port, s) = sim("amiga-kept.img", |_| {}, |_| vec![]);
+        let (mut port, s) = timed("amiga-kept.img", |_| {}, |_| vec![]);
         assert_eq!(exchange(&mut port, &hello(0xFFFF), WAIT), [(HELLO | RESPONSE, 0xFFFF, OK)]);
         let write = rw(WRITE, 0, 0, 1, 5, &[0x11; HARD_DISK_SECTOR]);
         assert_eq!(exchange(&mut port, &write, WAIT), [(WRITE | RESPONSE, 0, OK)]);
@@ -3604,7 +3698,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_test_patterns_on_an_ata_disk() {
-        let (mut port, s) = sim("amiga-pattern.img", |_| {}, |_| vec![]);
+        let (mut port, s) = timed("amiga-pattern.img", |_| {}, |_| vec![]);
         let mut check = checker(&mut port);
         check(hello(1), OK);
         check(pattern(WRITE_TEST_PATTERN, 2, 0, RANDOM, 40, 100, 77), OK);
@@ -3640,7 +3734,7 @@ pub(crate) mod tests {
     }
 
     fn connection(name: &str, script: impl FnMut(&Request) -> Vec<Action> + Send + 'static) -> (Connection, Setup) {
-        let (port, s) = sim(name, |_| {}, script);
+        let (port, s) = timed(name, |_| {}, script);
         let c = Connection::on(port);
         assert_eq!(c.hello().unwrap(), Hello::Opened);
         (c, s)
@@ -3673,10 +3767,10 @@ pub(crate) mod tests {
     fn a_resume_that_starts_the_rom_again() {
         let time = T_RESP_SHORT * (MAX_RETRANSMITS + 2);
         thread::scope(|s| {
-            for (name, keeps_input) in [("suspend-lost.img", false), ("suspend-kept.img", true)] {
+            for (name, keeps_input) in [("restart-lost.img", false), ("restart-kept.img", true)] {
                 s.spawn(move || {
                     let restart = sim::Restart { time, keeps_input };
-                    let (port, s) = sim(name, |c| c.restart = Some(restart), |_| vec![]);
+                    let (port, s) = timed(name, |c| c.restart = Some(restart), |_| vec![]);
                     let c = Connection::on(port);
                     assert_eq!(c.hello().unwrap(), Hello::Opened);
                     assert_eq!(c.suspend(&suspend_request(STAY_IN_CMD_RESP)).unwrap(), Suspended::Yes);
@@ -3772,7 +3866,7 @@ pub(crate) mod tests {
 
     #[test]
     fn amiga_walks_suspend_fields_by_their_own_lengths() {
-        let (mut port, _) = sim("amiga-suspend-fields.img", |_| {}, |_| vec![]);
+        let (mut port, _) = timed("amiga-suspend-fields.img", |_| {}, |_| vec![]);
         let mut check = checker(&mut port);
         check(hello(1), OK);
         let good = suspend_fields([b"RESUME", b"REBOOT", b"OLDOLD"]);
@@ -3837,7 +3931,6 @@ pub(crate) mod tests {
     /// WRITE larger than channel 1 is complete only as fast as the Disk Manager
     /// ROM reads it.
     #[test]
-    #[cfg_attr(target_os = "linux", ignore = "a Linux pseudo-terminal's output queue is always empty")]
     fn request_not_sent_within_t_send_is_retransmitted() {
         let (result, took, s) = write_to_deaf_amiga("deaf.img", Duration::from_millis(1500));
         result.unwrap();
@@ -3865,7 +3958,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "linux", ignore = "a Linux pseudo-terminal's output queue is always empty")]
     fn session_ends_when_requests_are_never_sent() {
         let (result, took, _) = write_to_deaf_amiga("deaf-end.img", Duration::from_secs(10));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotConnected);
@@ -3875,7 +3967,7 @@ pub(crate) mod tests {
 
     #[test]
     fn largest_write_is_sent_at_amiga_rate() {
-        let (port, s) = sim(
+        let (port, s) = timed(
             "bigwrite.img",
             |c| c.rx_byte = Duration::from_micros(80),
             |_| vec![],

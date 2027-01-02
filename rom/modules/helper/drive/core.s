@@ -22,7 +22,7 @@ job:
     lda #S_TIME                 ; the disk: a byte never came
     cli                         ; for the limits of the answer
     jmp answer
-idle:                           ; each 256 ticks, 3.8 s
+idle:                           ; each 256 ticks, 3.8 s.  So a hold ends after 7.6 to 11.4 s without a change
     lda HOLD
     beq ticked
     dec HOLD
@@ -63,7 +63,7 @@ wait:
 again:
     lda HOLD                    ; a change starts the hold again
     beq plain
-    lda #16
+    lda #3
     sta HOLD
 plain:
     ldx #150
@@ -295,15 +295,15 @@ looking:
 none:
     sec
     rts
-found:
+found:                          ; the first byte comes 25 cycles after the mark's end at the earliest
+    lda DISK
+    clv
     lda CTRL
     eor SENSOR
     and #$10
     ora CHANGED
     sta CHANGED
     bne none
-    lda DISK
-    clv
     clc
 it_is:
     rts
@@ -563,7 +563,6 @@ next_header:
     jsr sync
     bcs over
 next_found:                     ; after a sync mark that was found already
-    inc A_SYNC                  ; the check counts them
     ldy #0
 header_byte:
     bvc header_byte
@@ -573,6 +572,7 @@ header_byte:
     iny
     cpy #8
     bne header_byte
+    inc A_SYNC                  ; the check counts them
     lda HEAD + 3
     asl a
     lda HEAD + 2

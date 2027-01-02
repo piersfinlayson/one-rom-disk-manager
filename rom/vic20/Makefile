@@ -39,13 +39,8 @@ BOOT_SRCS = src/boot.s $(RBCP_6502)/common/vic20_tv.s
 
 objects   = $(patsubst %.s,$(BUILD)/obj/%.o,$(notdir $(1)))
 
-DEPS      = rbcp_config.s dm_config.s cbm_config.s src/plat_defs.s src/screen_defs.s \
-            $(BUILD)/home.inc $(BUILD)/rest.inc \
-            ../6502/dm_defs.s ../6502/vars.s ../cbm-8bit/dos_defs.s ../cbm-8bit/bus_defs.s \
-            ../cbm-8bit/drv_defs.s ../cbm-8bit/vic20/iec_pins.s ../6502/unpack.s \
-            ../6502/rbcp/rbcp_segment.s ../6502/dm_module_defs.s ../6502/dm_module_load.s \
-            $(addprefix ../6502/,dm_caps.s dm_notify.s dm_module_info.s dm_hello.s dm_suspend_check.s dm_suspend_defs.s) \
-            $(addprefix ../cbm-8bit/,dm_drive_list.s dm_drive_failed.s dm_models.s) $(BUILD)/rbcp_source
+# Prerequisites of every object.  ca65 writes the files that a source includes to a .d beside the object.
+DEPS      = Makefile $(BUILD)/home.inc $(BUILD)/rest.inc $(BUILD)/rbcp_source
 
 .PHONY: all clean FORCE
 
@@ -71,7 +66,7 @@ define OBJECT_RULE
 
 $(call objects,$(1)): $(1) $(DEPS)
 	@mkdir -p $$(dir $$@)
-	$(AS) $(ASFLAGS) $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) $(ASFLAGS) $$< -o $$@
 
 endef
 
@@ -127,3 +122,5 @@ $(TARGET): $(call objects,$(BOOT_SRCS)) vic20_dm.cfg $(IMAGE2)
 
 clean:
 	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

@@ -200,7 +200,7 @@ class Mame:
         cmd = [os.environ.get("MAME", "mame"), target]
         if expansion not in ("", "none"):
             cmd += ["-exp", expansion]
-        cmd += ["-iec8", drive, "-iec9", drive,
+        cmd += ["-iec8", drive, "-iec9", args.drive9 or drive,
                 "-flop1", disks[0], *([] if blank else ["-flop2", disks[1]]),
                 "-rompath", args.rompath, "-video", "none", "-sound", "none",
                 "-skip_gameinfo", "-nothrottle", "-seconds_to_run", "200000",
@@ -296,7 +296,7 @@ def client(mame, work, *command, fails=False):
     return text if (p.returncode != 0) == fails else None
 
 
-COMMANDS = ("read", "bad", "write", "copy", "format", "full", "test", "grow",
+COMMANDS = ("two", "alone", "five", "read", "bad", "write", "copy", "format", "full", "test", "grow",
             "image", "files")
 
 
@@ -339,17 +339,26 @@ def main():
         sys.exit(stage.stderr.strip())
     args.stage = (stage.stdout.rstrip("\n").split(" ") + [""])[:4]
     args.rompath = os.path.join(work, "test-" + args.arm, "roms")
+    # CBM_DRIVE9 is drive 9's model, if it isn't CBM_DRIVE
+    args.drive9, other = None, os.environ.get("CBM_DRIVE9")
+    if other:
+        os.makedirs(work + "/9")
+        stage = subprocess.run([os.path.join(HERE, "dm_run.sh"), args.arm, args.image, work + "/9", args.rom_dir],
+                               env=dict(os.environ, CBM_RUNS="stage", CBM_DRIVE=other), capture_output=True, text=True)
+        args.drive9 = stage.stdout.split(" ")[2]
+        args.rompath += ";" + os.path.join(work, "9", "test-" + args.arm, "roms")
 
     rng = random.Random(int(os.environ.get("CBM_SEED") or "1"))
     disk8 = layout.random(rng, b"DRIVE 8", b"D8")
-    disk9 = layout.random(rng, b"DRIVE 9", b"D9")
+    kind9 = {"1571": "d71", "1581": "d81", "1541": "d64"}.get(other, kind)
+    disk9 = Layout(kind9).random(rng, b"DRIVE 9", b"D9")
     new = layout.random(rng, b"NEW DISK", b"ND")
     both = Layout("d71")
     grown = both.random(rng, b"BOTH SIDES", b"BS")
     one_sided = bytearray(both.random(rng, b"ONE SIDE", b"OS"))
     one_sided[both.header + 3] = 0
     path8 = os.path.join(work, "drive8." + kind)
-    path9 = os.path.join(work, "drive9." + kind)
+    path9 = os.path.join(work, "drive9." + kind9)
     commands = (args.commands or "read,bad,write,copy,format").split(",")
     if kind != "d64" and not args.commands:
         commands.remove("bad")
@@ -372,6 +381,21 @@ def main():
                                   capture_output=True, text=True)
             check(made.returncode == 0 and os.path.getsize(path9) == len(disk9),
                   "format --image makes a %s of %d bytes" % (kind, len(disk9)))
+        if command in ("two", "alone", "five"):                    # MAME's 1541 can lose bits of what it writes, so its file is there before
+            source = rng.randbytes(6000)
+            with open(os.path.join(work, "source.prg"), "wb") as f:
+                f.write(source)
+            made = subprocess.run([CLIENT, "put", "--image", path8, "--yes", os.path.join(work, "source.prg"), "8:SOURCE"],
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            subprocess.run([CLIENT, "put", "--image", path9, "--yes", os.path.join(work, "source.prg"), "8:SOURCE"], stdin=subprocess.DEVNULL, capture_output=True)
+            # MAME's 1541 can't write some sectors, and these move the file and its directory entry to others
+            fill = os.path.join(work, "fill.prg")
+            for p, k in (path8, kind), (path9, kind9):
+                for n in range(8 if k == "d64" else 0):
+                    with open(fill, "wb") as f:
+                        f.write(rng.randbytes(700))
+                    subprocess.run([CLIENT, "put", "--image", p, "--yes", fill, "8:FILL%d" % n], stdin=subprocess.DEVNULL, capture_output=True)
+            check(made.returncode == 0, "drive 8's disk has SOURCE " + made.stderr.strip()[-80:])
         disks = (path8, path9)
         if args.mfi and command in ("full", "test", "grow"):
             disks = (path8, os.path.join(work, "drive9.mfi"))
@@ -412,6 +436,56 @@ def main():
                 with open(path, "wb") as f:
                     f.write(new)
                 client(mame, work, "write-disk", "--drive", "9", "--yes", path)
+            elif command == "five":
+                # Five copies one after the other, and each finds both drives.  The file is read back after each
+                found = lost = 0
+                for n, (a, b) in enumerate([("8", "9"), ("9", "8"), ("8", "9"), ("9", "8"), ("8", "9")]):
+                    name = "%s:COPY%d" % (b, n)
+                    for c in (["cp", "--from-drive", a, "--to-drive", b, "--yes", a + ":SOURCE", name],
+                              ["get", "--drive", b, "--yes", name, os.path.join(work, "got.prg")]):
+                        if os.path.exists(os.path.join(work, "got.prg")):
+                            os.remove(os.path.join(work, "got.prg"))
+                        p = subprocess.run([CLIENT, c[0], "--serial", mame.port, *c[1:]], stdin=subprocess.DEVNULL,
+                                           capture_output=True, timeout=800)
+                        text = (p.stdout + p.stderr).decode("utf-8", "replace").replace("\r", "\n")
+                        last = text.strip().split("\n")[-1]
+                        check("not detected" not in text and "Detected drives" not in text, "%s: %s" % (" ".join(c[:1] + c[-2:]).replace(work + "/", ""), last if p.returncode else "right"))
+                        if p.returncode and "READ ERROR" in last and (drive if b == "8" else other or drive) != "1581":
+                            lost += 1           # MAME's 1541 loses bits of what it writes
+                            break
+                        check(p.returncode == 0, "exit status %d" % p.returncode)
+                        if c[0] == "get":
+                            check(os.path.exists(work + "/got.prg") and read_file(work + "/got.prg") == source, name + " has the same bytes")
+                            found += 1
+                # A D64 that MAME saves after a lost write can have other sectors wrong, so this is read before it ends
+                for n in "89":
+                    if os.path.exists(os.path.join(work, "got.prg")):
+                        os.remove(os.path.join(work, "got.prg"))
+                    client(mame, work, "get", "--drive", n, "--yes", n + ":SOURCE", os.path.join(work, "got.prg"))
+                    check(os.path.exists(work + "/got.prg") and read_file(work + "/got.prg") == source, n + ":SOURCE is as it was")
+                print("         %d copies right, and %d that MAME's 1541 lost" % (found, lost))
+                check(found + lost == 5, "each copy is right, or its write is one that MAME's 1541 lost")
+            elif command == "alone":
+                path = os.path.join(work, "one.prg")
+                with open(path, "wb") as f:
+                    f.write(rng.randbytes(1500))
+                client(mame, work, "put", "--drive", "8", "--yes", path, "8:SHORT")
+            elif command == "two":
+                # Both drives in one command, each read and written
+                path, got = os.path.join(work, "one.prg"), os.path.join(work, "got.prg")
+                short = rng.randbytes(1500)
+                with open(path, "wb") as f:
+                    f.write(short)
+                def same(name, data):
+                    if os.path.exists(got):
+                        os.remove(got)
+                    client(mame, work, "get", "--drive", name[0], "--yes", name, got)
+                    check(os.path.exists(got) and read_file(got) == data, name + " has the same bytes")
+                client(mame, work, "cp", "--from-drive", "8", "--to-drive", "9", "--yes", "8:SOURCE", "9:COPY")
+                same("9:COPY", source)
+                client(mame, work, "put", "--drive", "9", "--yes", path, "9:SHORT")
+                client(mame, work, "cp", "--from-drive", "9", "--to-drive", "8", "--yes", "9:SHORT", "8:SHORT")
+                same("8:SHORT", short)
             elif command == "copy":
                 client(mame, work, "copy-floppy", "--from-drive", "8",
                        "--to-drive", "9", "--yes")

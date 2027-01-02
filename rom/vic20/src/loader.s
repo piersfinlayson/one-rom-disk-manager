@@ -5,6 +5,7 @@
 
     .include "dm_defs.s"
     .include "dm_module_defs.s"
+    .include "bus_defs.s"
     .include "screen_defs.s"
 
 .import dm_buf

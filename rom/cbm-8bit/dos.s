@@ -24,6 +24,10 @@
 .import bus_waiting
 
 .export dos_find
+.ifndef CONFIG_CBM_IEEE488
+.export fill_listeners
+.export listen_command
+.endif
 .ifdef CONFIG_CBM_IEEE488
 .export find_dos_one            ; for dos_id, which is in ieee488_id.s
 .export dos_jobs
@@ -327,9 +331,9 @@ bus_failed:
     rts
 
 fill_command:
-    lda #BUS_SA_DATA | DOS_CH_COMMAND
-    jsr dos_listen
+    jsr listen_command
     bcs status_out
+fill_listeners:                 ; for each drive that is a listener
     ldy #0
 @byte:
     iny
@@ -354,7 +358,9 @@ unlisten_pause:
 status_out:
     rts
 
-; dos_listen and dos_talk — A = secondary address.
+; dos_listen and dos_talk — A = secondary address.  listen_command — dos_listen for the command channel.
+listen_command:
+    lda #BUS_SA_DATA | DOS_CH_COMMAND
 dos_listen:
     tax
     lda DOS_DEVICE

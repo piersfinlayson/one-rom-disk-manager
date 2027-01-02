@@ -239,12 +239,12 @@ for name in $A2_RUNS; do
     fi
     # On macOS SDL moves the desktop to a new Space even under -video none.  The dummy driver
     # prevents that.  MAME reports a wrong checksum for the image under test.
-    SDL_VIDEODRIVER=dummy \
+    SDL_VIDEODRIVER=dummy TEST_LUA="$A2_TEST/$script" \
     "$MAME" $A2_MACHINE "$@" -rompath "$work/roms" \
          $video -sound none -skip_gameinfo -nothrottle \
          -cfg_directory "$work/cfg-$name" -nvram_directory "$work/nvram-$name" \
          -snapshot_directory "$work" \
-         -autoboot_script "$A2_TEST/$script" > "$log" 2>&1 || true
+         -autoboot_script "$here/../../test/boot.lua" > "$log" 2>&1 || true
     [ $name != link ] || exit 0
     sed -n '/^START/,$p' "$log" | grep -a -v '^Average speed' || true
     grep -q '^PASS' "$log" || { echo "FAIL the whole log is $log" >&2; result=1; }

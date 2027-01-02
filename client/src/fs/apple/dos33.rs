@@ -235,6 +235,8 @@ pub struct Files {
     /// The number CATALOG displays, which is in the header of each sector.
     volume: u8,
     per_track: u8,
+    /// Set by `end_loops`.
+    ending: bool,
 }
 
 /// Where the sectors of a file are.
@@ -314,7 +316,7 @@ impl Map {
 /// `volume` is the number in the disk's sector headers.
 pub fn open(dev: Device, volume: u8) -> io::Result<Files> {
     let per_track = super::per_track(&dev.disk);
-    Ok(Files { store: Store { dev, paired: false }, volume, per_track })
+    Ok(Files { store: Store { dev, paired: false }, volume, per_track, ending: false })
 }
 
 /// The sectors of a 13-sector disk that can have no data, when its map can tell them from
@@ -384,10 +386,20 @@ impl Files {
         let mut slots = Vec::new();
         let mut seen = HashSet::new();
         let mut at = place(&self.read(VTOC)?, CATALOG);
+        let mut last = None;
         while at.0 != 0 {
             stop::check()?;
-            if !self.exists(at) || !seen.insert(at) {
+            if !self.exists(at) {
                 return Err(damaged("the catalog"));
+            }
+            if !seen.insert(at) {
+                let Some(last) = last.filter(|_| self.ending) else {
+                    return Err(damaged("the catalog"));
+                };
+                let mut b = self.read(last)?;
+                b[1..3].fill(0);
+                self.store.write_one(self.number(last), b)?;
+                break;
             }
             let b = self.read(at)?;
             for n in 0..ENTRIES {
@@ -397,6 +409,7 @@ impl Files {
             if slots.iter().any(|s| s.entry[0] == 0) {
                 break;
             }
+            last = Some(at);
             at = place(&b, 1);
         }
         Ok(slots)
@@ -418,45 +431,43 @@ impl Files {
     fn sectors(&self, slot: &Slot) -> io::Result<Sectors> {
         match self.walk(slot)? {
             (s, false) => Ok(s),
-            (_, true) => Err(damaged("the file")),
+            _ => Err(damaged("the file")),
         }
     }
 
-    /// The same, which stops at a list that loops, and whether one does.
+    /// The same, which stops at a list that loops or isn't on the disk, and leaves out each sector
+    /// that isn't, and whether there is one of those.
     fn walk(&self, slot: &Slot) -> io::Result<(Sectors, bool)> {
-        let bad = || damaged("the file");
         let mut s = Sectors { lists: Vec::new(), data: Vec::new() };
         let mut at = place(&slot.entry, 0);
-        let mut looped = false;
-        while at.0 != 0 && !looped {
+        let mut damaged = false;
+        while at.0 != 0 {
             stop::check()?;
-            if !self.exists(at) {
-                return Err(bad());
+            if !self.exists(at) || s.lists.contains(&at) {
+                damaged = true;
+                break;
             }
             let b = self.read(at)?;
             s.lists.push(at);
             for n in 0..PER_LIST {
                 let p = place(&b, PAIRS + n * 2);
-                if !self.exists(p) {
-                    return Err(bad());
-                }
-                s.data.push((p.0 != 0).then_some(p));
+                damaged |= !self.exists(p);
+                s.data.push((p.0 != 0 && self.exists(p)).then_some(p));
             }
             at = place(&b, 1);
-            looped = s.lists.contains(&at);
         }
         let end = s.data.iter().rposition(Option::is_some).map_or(0, |n| n + 1);
         s.data.truncate(end);
-        Ok((s, looped))
+        Ok((s, damaged))
     }
 
-    /// The sectors that are freed with a file. A list that loops is damaged and can run into
-    /// another file, so none of its sectors that another file or the catalog uses is freed. None is
-    /// freed if another file or the catalog can't be read.
+    /// The sectors that are freed with a file. One whose list loops, or with a link off the disk,
+    /// is damaged and can run into another file, so none of its sectors that another file or the
+    /// catalog uses is freed. None is freed if another file or the catalog can't be read.
     fn freed_with(&self, slot: &Slot) -> io::Result<Vec<Place>> {
-        let (sectors, looped) = self.walk(slot)?;
+        let (sectors, damaged) = self.walk(slot)?;
         let mut freed: Vec<Place> = sectors.all().collect();
-        if looped {
+        if damaged {
             let others = || -> io::Result<HashSet<Place>> {
                 let mut used = HashSet::from([VTOC]);
                 for other in self.files()? {
@@ -612,6 +623,14 @@ impl Filesystem for Files {
         }
         let slot = self.find(path)?;
         self.entry(&slot)
+    }
+
+    fn end_loops(&mut self, on: bool) {
+        self.ending = on;
+    }
+
+    fn directory_id(&mut self, dir: &[&str]) -> io::Result<u32> {
+        if dir.is_empty() { Ok(0) } else { Err(not_found()) }
     }
 
     fn list(&mut self, dir: &[&str]) -> io::Result<Vec<Entry>> {

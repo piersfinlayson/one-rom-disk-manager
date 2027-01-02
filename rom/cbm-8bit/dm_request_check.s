@@ -167,8 +167,7 @@ command_start:
     sta drv_flags, x
     rts
 
-; command_end — REPLY_LEN, from command_length and X.  Pads the reply to a multiple of 4, and has the response's
-; length in dm_len for a request.  Clobbers A, X, Y.
+; command_end — REPLY_LEN, from command_length and X.  Pads the reply to a multiple of 4.  Clobbers A, X, Y.
 command_end:
     ldy #CB_REPLY_LEN
     txa
@@ -192,15 +191,6 @@ command_end:
     bne @pad
     inx                         ; the padding reached 256
 @padded:
-    lda dm_hdr + F_TYPE
-    cmp #REQ_DRIVE_COMMAND
-    bne @out
-    stx dm_len + 1
-    tya
-    clc
-    adc #C_REPLY
-    sta dm_len
-@out:
     rts
 
 ; ---------------------------------------------------------------------------

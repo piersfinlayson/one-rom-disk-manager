@@ -22,6 +22,8 @@ mod pipe;
 mod reboot;
 mod shell;
 mod stop;
+#[cfg(test)]
+mod stops;
 mod system;
 mod text;
 mod volume;
@@ -732,7 +734,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `--drive` accepts any name, because the Disk Manager ROM lists the drives.
@@ -743,6 +745,15 @@ mod tests {
             let Command::Validate { drive: got, .. } = args.command else { unreachable!() };
             assert_eq!(got.unwrap(), drive.to_ascii_lowercase());
         }
+    }
+
+    /// Runs `format` as typed, for tests in other modules.
+    pub(crate) fn run_format(words: &[&str]) -> Result<bool, String> {
+        let args = Args::try_parse_from(words).map_err(|e| e.to_string())?;
+        let Command::Format { disk, name, fs, own, single_sided, quick, hard_disk, yes } = args.command else { unreachable!("format") };
+        let id = own.value::<String>("id").map(String::as_str);
+        let volume = Options { name: name.as_deref(), fs, id, single_sided };
+        format(&disk, &FormatOptions { volume, quick, own: &hard_disk, yes })
     }
 
     /// With any name accepted, the drive is checked when it's connected to.

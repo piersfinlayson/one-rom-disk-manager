@@ -4,6 +4,10 @@
 .import simple, limit_check, lines_free, pulled, send_bits, index, drive_y, fail_with
 .import since, ports, has, msg, answer, drive, tries, no_id, target, kept, kept_id, its_part, piece, its_job, ask, wait_for, sent_now, answer_in
 .export load
+.import end_holds
+.ifdef VIC
+.import high_part
+.endif
 .segment "LOADING"
 u1:     .byte "U1", $1D, "3 0 18 5"      ; $1D is a separator, and U0 with it does nothing in a 1571
 u1_length = * - u1
@@ -13,8 +17,17 @@ uj:     .byte "UJ"
 uj_length = * - uj
 ; load: our program in drive.  Carry set if it can't be.  The loader goes to each supported drive first, because one wrong bit can send U7 to another one
 load:
+    jsr load_it
+    php
+    HIGH P_EVENTS
+    bcs still_held
+    jsr end_holds               ; each other drive was on hold for it
+still_held:
+    plp
+    rts
+load_it:
     jsr dos_ready_l
-    bcs load_fails
+    bcs load_dead
     jsr load_once
     bcc started_it
     lda no_id                   ; nothing has started, so the DOS goes on without a reset
@@ -23,15 +36,17 @@ load:
     jsr limit_check
     bcs load_fails
     jsr dos_ready_l             ; the loader resets the drive if the core was damaged
-    bcs load_fails
+    bcs load_dead
     lda #<uj
     ldx #uj_length
     jsr dos_command
     dec tries
-    bne load
+    bne load_it
 load_fails:
     sec
     rts
+load_dead:                      ; the DOS doesn't answer, and A says why.  The ROM's code would wait for it again
+    jmp fail_with
 started_it:
     jsr index
     ora #HAS_CORE | LOADED
@@ -53,37 +68,7 @@ another_disk:
     lda #MEDIA_CHANGED
     jmp fail_with
 load_once:
-    lda drive
-    sta target
-    lda #0
-    sta no_id
-    ldy #DRIVES - 1
-each_drive:
-    lda has, y
-    and #HAS_CORE | SUPPORTED
-    cmp #SUPPORTED
-    bne not_this
-    sty its_part
-    jsr drive_y
-    jsr send_loader
-    ldy its_part
-    bcc not_this
-    jsr UNLISTEN                ; it's switched off
-    ldy its_part
-    lda target
-    cmp drive
-    sec
-    beq drive_back              ; that is the one to load
-    lda #0                      ; and the others are left out until they are identified again
-    sta has, y
-not_this:
-    dey
-    bpl each_drive
-    clc
-drive_back:
-    lda target
-    sta drive
-    bcs no_load
+.include "../cbm/each_drive.s"
     lda #<u1                    ; through the ROM, which first stops a 1541's DOS from knocking the head
     ldx #u1_length
     jsr dos_command
@@ -159,51 +144,7 @@ a_page:
     jmp simple
 load_out:
     rts
-; dos_command: a command of X bytes at A, in this page of texts, with the ROM's DRIVE_COMMAND.  The reply is in block_
-dos_command:
-    sta Z_SOURCE
-    lda #>u1
-    .assert >u1 = >(uj + uj_length), lderror, "The commands are in one page"
-    sta Z_SOURCE + 1
-    stx block_ + 7
-    ldy #6
-    lda #0
-clear:
-    sta block_, y
-    dey
-    bpl clear
-    sta block_ + 8
-    sta block_ + 9
-    lda #block_size
-    sta block_ + 1
-    lda drive
-    sta block_ + 2
-    jsr CLOCK                   ; the seconds that the request has left, 17 less those that have gone.  U1 can take 15 on an unformatted disk
-    sec
-    sbc since
-    txa
-    sbc since + 1
-    lsr a
-    lsr a
-    eor #$FF
-    clc
-    adc #18
-    beq a_second
-    bcs its_time
-a_second:
-    lda #1
-its_time:
-    sta block_ + 5
-    ldy #0
-its_byte:
-    lda (Z_SOURCE), y
-    sta block_ + 10, y
-    iny
-    cpy block_ + 7
-    bne its_byte
-    lda #<block_
-    ldx #>block_
-    jmp DRIVE_COMMAND
+.include "../cbm/dos_command.s"
 ; send_loader: a page to the drive's buffer 2, as the data of a channel, and "#0" for U1.  I0 is first and through the ROM, because OPEN does the same by itself,
 ; and a 1541's DOS then knocks the head if it can't read track 18
 send_loader:
@@ -221,7 +162,11 @@ send_loader:
     lda drive
     cmp target
     bne first_open
+    ldx block_ + 7
+    cpx #'9'                    ; 29: the DOS took the ID from a header that has another one.  The next try finds another header first
+    beq wrong_id
     sta no_id                   ; nothing on the disk would be right without it
+wrong_id:
     sec
     rts
 first_open:                     ; after a command that failed on the disk the first OPEN fails too
@@ -257,100 +202,7 @@ more:
     jmp UNLISTEN
 sent_out:
     rts
-; send_y: SEND, which changes Y
-send_y:
-    sty piece
-    jsr SEND
-    ldy piece
-    rts
-open:
-    sta msg
-    lda drive
-    jsr LISTEN
-    bcs open_out
-    lda #'#'
-    ldx #0
-    jsr SEND
-    bcs open_out
-    lda msg
-    ldx #1
-    jsr SEND
-    bcs open_out
-    jmp UNLISTEN
-open_out:
-    rts
-; send_command: Y bytes at A/X to the drive's DOS, without reading its status
-send_command:
-    sta Z_SOURCE
-    stx Z_SOURCE + 1
-    sty Z_LAST
-    lda drive
-    ldx #$6F
-    jsr LISTEN
-    bcs peek_out
-    ldy #0
-command_byte:
-    lda (Z_SOURCE), y
-    iny
-    ldx #0
-    cpy Z_LAST
-    bne not_last
-    inx
-not_last:
-    jsr send_y
-    bcs peek_out
-    cpy Z_LAST
-    bne command_byte
-    jmp UNLISTEN
-; peek: Y bytes from X/A of the drive's memory with M-R, 0 for 256.  Two go to answer, and 256 are compared with the loader.  Carry set if they differ
-peek:
-    sta peek_command + 3
-    stx peek_command + 4
-    sty peek_command + 5
-    lda #<peek_command
-    ldx #>peek_command
-    ldy #6
-    jsr send_command
-    bcs peek_out
-    lda drive
-    ldx #$6F
-    jsr TALK
-    bcs peek_out
-    ldy #0
-    sty Z_CHECK
-    sty Z_LAST
-each_byte:
-    sty piece
-    jsr RECEIVE
-    bcs peek_out
-    ldy piece
-    stx Z_LEFT
-    ldx peek_command + 5
-    beq compare_it
-    cpy #2
-    bcs extra
-    sta answer, y
-    bcc extra                   ; always taken
-compare_it:
-    eor loader, y
-    ldx Z_LAST                  ; not the carriage return after the 256
-    bne extra
-    ora Z_CHECK
-    sta Z_CHECK
-extra:
-    iny
-    bne not_all
-    inc Z_LAST
-not_all:
-    lda Z_LEFT
-    beq each_byte
-    jsr UNTALK
-    lda Z_CHECK
-    cmp #1                      ; carry set if it isn't 0
-peek_out:
-    rts
-    READY dos_ready_l
-peek_command: .byte "M-R", 0, 0, 0
+.include "../cbm/dos.s"
 u7:     .byte "U7", 0, 0, 0, 0
 sums_lo: .byte <SUM_1541, <SUM_1571
 sums_hi: .byte >SUM_1541, >SUM_1571

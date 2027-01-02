@@ -7,8 +7,9 @@
 .ifdef VIC
 .import high_part, low_part
 .endif
-.import rank, is_right, crc_start, codes, send_w
-CHECK_LENGTH = 206              ; the check part with its CRC, 40 fives and 6
+.import rank, is_right, crc_start, codes, send_w, check_all, next_wanted
+.export todo
+CHECK_LENGTH = 226              ; the check part with its CRC, 44 fives and 6
 Z_BYTE  = S                     ; the CRC is in expected before a block is sent
 .ifdef VIC
 TABLES_W = RAM + $400           ; SETUP_W is in the two pages before
@@ -55,6 +56,7 @@ copy:
     sta todo, x
     dex
     bpl copy
+    jsr check_all
     jsr ask
     bcs out
     lda sector
@@ -179,22 +181,22 @@ lookup_d4:
     jmp encode_group
 encoded:
     rts
-; next_wanted: takes the next sector out of todo, from Z_SECTOR on.  There is one.  Clobbers A, X and Y
-next_wanted:
-    lda Z_SECTOR
-    cmp sectors
-    bcc on_track
-    sbc sectors
-    sta Z_SECTOR
-on_track:                       ; A = Z_SECTOR
-    jsr index_bit
-    and todo, x
-    bne found
-    inc Z_SECTOR
-    bne next_wanted             ; always taken
-found:
-    eor todo, x
-    sta todo, x
+; keep_crc: S to the expected ones of place Z_INDEX.  Clobbers A, X and Y
+keep_crc:
+    lda Z_INDEX
+    asl a
+    asl a
+    adc Z_INDEX
+    tax
+    ldy #0
+keep:
+    lda S, y
+    sta expected, x
+    inx
+    iny
+    cpy #5
+    bne keep
+    TABLES_OUT
     rts
 ; send_block: the block, with A = its sector first and the request's number.  Carry set if the drive doesn't take it.  Clobbers A, X and Y
 send_block:
@@ -529,21 +531,7 @@ encode:
     sta Z_SOURCE + 1
     lda #1
     jsr encode_groups
-    lda Z_INDEX
-    asl a
-    asl a
-    adc Z_INDEX
-    tax
-    ldy #0
-keep:
-    lda S, y
-    sta expected, x
-    inx
-    iny
-    cpy #5
-    bne keep
-    TABLES_OUT
-    rts
+    jmp keep_crc
 ; check_part: its code, to the five arrays.  On a C64 it goes to the RAM under BASIC, and One ROM is out because sta RAW, x reads too
 check_part:
     TABLES_IN
@@ -566,7 +554,7 @@ part:
     sta RAW_4, x
     iny
     inx
-    cpy #210
+    cpy #230
     bcc part
     TABLES_OUT
     rts

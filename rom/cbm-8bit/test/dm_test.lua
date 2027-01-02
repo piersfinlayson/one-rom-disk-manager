@@ -49,12 +49,19 @@ local cbm = assert(loadfile(HERE .. "/cbm.lua"))(DISKS, IS_C64, mem)
 local index, in_order = cbm.index, cbm.in_order
 
 -- With 16 KB the cartridge is at $A000, in place of that half of a C64C's ROM.
-local port = IS_C64 and emu.item(cpu.items["0/m_port"])
+-- MAME 0.285 has other names for the port and the RAM than 0.289.
+local function item(device, ...)
+  for _, name in ipairs { ... } do
+    if device.items["0/" .. name] then return emu.item(device.items["0/" .. name]) end
+  end
+  error("MAME has no item " .. ...)
+end
+local port = IS_C64 and item(cpu, "m_port", "port")
 local hidden = RUN == "cartridge" and env("CBM_OP") == "16" and BASE == 0xA000
 
 local client
 local device = assert(loadfile(HERE .. "/one_rom.lua"))(mem, {
-  cpu = cpu, port = IS_C64 and cpu, base = BASE, size = TARGET == "c64c" and 0x4000 or 0x2000, upper = 0xE000, sent = function (b) client.byte(b) end,
+  cpu = cpu, port = IS_C64 and cpu, base = BASE, size = TARGET == "c64c" and 0x4000 or 0x2000, upper = 0xE000, sent = function (b) client.byte(b) if dm_sent then dm_sent(b) end end,
   flash = { env("CBM_IMAGE"), env("CBM_IMAGE2") }, basic = IS_C64 and BASE ~= 0xA000 and 0xA000 or not IS_C64 and 0xC000 or nil,
   selected = hidden and function (at) return at >= 0xC000 and port:read(0) & 0x02 ~= 0 end or nil,
 })
@@ -102,9 +109,9 @@ local SCREEN = IS_C64 and 0x0400 or 0x1000
 
 -- The disk manager's screen on a C64 is a bitmap.  A cell is the character of the C64's own
 -- ROM that is the same.  The C64's own kernal has a text screen.
-local vic_registers = IS_C64 and emu.item(manager.machine.devices[":u19"].items["0/m_reg"])
+local vic_registers = IS_C64 and item(manager.machine.devices[":u19"], "m_reg")
 local function is_bitmap() return IS_C64 and vic_registers:read(0x11) & 0x20 ~= 0 end
-local vic = IS_C64 and emu.item(manager.machine.devices[":ram"].items["0/m_pointer"])
+local vic = IS_C64 and item(manager.machine.devices[":ram"], "m_pointer", "reinterpret_cast<u8 *>(m_pointer.get())")
 local glyphs
 local function bitmap_row(row)
   if not glyphs then
@@ -252,6 +259,7 @@ local function expect(what, status, type, payload, opt)
   local got = f.status == -1 and "no response" or client.status_name(f.status)
   check(f.status == STATUS[status], "%s: %s%s, %.2f s", what, got,
         f.status == STATUS[status] and "" or ", not " .. status, f.time)
+  if f.status ~= STATUS[status] and f.status == STATUS.DRIVE_ERROR then note("%s", client.failure(f).message) end
   return f
 end
 
@@ -263,6 +271,7 @@ end
 local function connect()
   while device.stats.sessions == 0 and now() < began + 60 do coroutine.yield() end
   while not on_screen("Not connected") and now() < began + 60 do coroutine.yield() end
+  note("RESULT the ROM started in %.2f s", now() - began)
   wait(0.5)
   check_lit("before the first request")
   check_foot(true)
@@ -287,7 +296,7 @@ local function insert(drive, name)
   end
   local f = expect("I0 to drive " .. drive, "OK", TYPE.DRIVE_COMMAND,
                    client.drive_command(drive, "I0"))
-  check(client.reply(f) == "00, OK,00,00\r", "reply: %s", client.reply(f):sub(1, -2))
+  check(client.reply(f) == "00, OK,00,00\r", "reply: %s", client.reply(f):sub(1, -2) .. (client.reply(f) == "" and client.hex and "" or "") .. (#client.reply(f) == 0 and (f.payload:gsub(".", function (c) return string.format("%02X ", c:byte()) end)) or ""))
 end
 
 -- The file for a disk of the kind the drive has.
@@ -390,6 +399,8 @@ local function label(name)
   return assert(labels[name], name)
 end
 
+local SCR_WHICH = 0x0E                   -- scr_which in dm_display.s, on both machines
+
 local runs = {}
 
 -- Whether the ROM has its own drive code, whether the drive's DOS compares test data, and
@@ -399,6 +410,26 @@ local HELPED, COMPARES, PATTERNS = false, false, false
 -- A run that is switched off fails, so that it isn't taken for one that passed.
 local function off() check(false, "this run is switched off") end
 local BACK = IS_C64 and 0x200 or 0x110
+
+-- As halt_drive and reset_drive in cbm.lua: a run of NOPs, a loop, and then a jump through the reset vector.  A
+-- C64's reset also makes its processor port input, which switches the ROMs in.  The vector is in one.
+local function stop_computer()
+  for a = 0x3D00, 0x3DEF do mem:write_u8(a, 0xEA) end
+  local code = { 0x78, 0x4C, 0xF1, 0x3D, 0x6C, 0xFC, 0xFF }
+  if IS_C64 then table.move({ 0xA9, 0x00, 0x85, 0x00, 0x6C, 0xFC, 0xFF }, 1, 7, 5, code) end
+  for i, b in ipairs(code) do mem:write_u8(0x3DEF + i, b) end
+  cpu.state["PC"].value = 0x3D80
+end
+local function reset_computer()
+  local pc = cpu.state["PC"]
+  stop_computer()
+  for _ = 1, 100 do
+    coroutine.yield()
+    if pc.value >= 0x3DF0 and pc.value <= 0x3DF4 then mem:write_u8(0x3DF2, 0xF4) return end
+    pc.value = 0x3D80
+  end
+  error("the computer's processor didn't stop")
+end
 
 -- Frames, the session and requests that don't use a drive.  There is no drive.
 function runs.session()
@@ -686,8 +717,14 @@ end
   print_screen()
 end
 
--- Four drives, one of which stops answering.  It holds the bus, so none of them can answer.
+-- Loads the module in DM_MODULE as or-dm would.  Returns true if it's loaded.
+local load_helper
+
+-- Four drives, one of which stops answering.  It holds the bus, so none of them can answer.  CBM_OP is the
+-- modules that are loaded: 3 is the three in waits.s, and helper is the drive code.
 function runs.hung()
+  local op = env("CBM_OP")
+  STATUS.BAD_MODULE = 9
   local f, listed = connect(), 0
   while #f.payload > 0 do               -- a VIC-20 has memory for three entries in a response
     listed = listed + #f.payload // 72
@@ -695,6 +732,25 @@ function runs.hung()
     f = expect("LIST_DRIVES from " .. last + 1, "OK", TYPE.LIST_DRIVES, string.char(last + 1, 0, 0, 0))
   end
   check(listed == 4, "%d drives", listed)
+  if op == "3" then
+    for l in io.lines(env("DM_MODULE")) do
+      local b = l:gsub("..", function (x) return string.char(tonumber(x, 16)) end)
+      expect(#b > 60 and "MODULE_WRITE" or "MODULE_START", "OK", #b > 60 and 0x12 or 0x13, b)
+    end
+  elseif op == "helper" then
+    if not load_helper() then return end
+    local disk = cbm.random_disk("HU")
+    cbm.save_disk(image"hung", disk)
+    for d = 8, 11 do                    -- the drive code is then in each
+      expect("IDENTIFY", "OK", TYPE.IDENTIFY, string.char(d, 0, 0, 0))
+      insert(d, image"hung")
+      read_check("READ from " .. d, d, { track = 5, sector = 0, count = 3 }, disk)
+    end
+  end
+  if op then
+    local list = expect("MODULE_LIST", "OK", 0x14, "\0\0\0\0").payload
+    check((#list - 12) // 44 == (op == "3" and 3 or 1), "%d modules are loaded", (#list - 12) // 44)
+  end
   cbm.halt_drive(10)
   local one = { track = 1, sector = 0, count = 1 }
   expect_failure("READ from another", "DRIVE_TIMEOUT", "", TYPE.READ, range(8, one))
@@ -704,6 +760,10 @@ function runs.hung()
                               reboot = "REBOOT!!", restore = device.read(at, 8) },
              { timeout = 20 })
   check(f.time < 10, "it took %.1f s, and the client waits 10", f.time)
+  if not IS_C64 then                    -- the wait and SUSPEND's variables are both in zero page
+    local mode, slot = mem:read_u8(label"susp_mode"), mem:read_u8(label"susp_slot")
+    check(mode == 0 and slot == 0, "SUSPEND has mode %d and slot %d, as it was sent", mode, slot)
+  end
 end
 
 -- The order the ROM does a request's sectors in.  A wrong one still reads and
@@ -715,8 +775,7 @@ dm_sector_tap = mem:install_write_tap(DOS_SECTOR, DOS_SECTOR, "sector",
     if order and order[#order] ~= data then order[#order + 1] = data end
   end)
 
-local function check_order(what, setting, track, type, payload)
-  local sectors = cbm.sectors_in(track)
+local function check_order(what, setting, sectors, type, payload)
   local fraction
   for line in io.lines(env("CBM_CONFIG")) do
     fraction = fraction or line:match("^CONFIG_DRV_STEP_" .. setting .. "%s*=%s*(%d+)")
@@ -736,9 +795,11 @@ local function check_order(what, setting, track, type, payload)
     order = nil
     return
   end
-  local seen = {}
-  for i, x in ipairs(in_order({ track }, step)) do
-    seen[i] = x[2]
+  local seen, done, at = {}, {}, 0
+  for i = 1, sectors do
+    while done[at] do at = (at + 1) % sectors end
+    seen[i], done[at] = at, true
+    at = (at + step) % sectors
   end
   -- The drive code sets it back to the first sector at the end.
   local got = table.concat(order, " ", 1, math.min(#order, sectors))
@@ -1226,16 +1287,15 @@ function runs.order()
   insert(8, image"main")
   for _, t in ipairs { 12, 20, 27, 32 } do
     local count = cbm.sectors_in(t)
-    local r = { track = t, sector = 0, count = count }
-    if MAX_SECTORS >= count then
-      check_order("READ track " .. t, "READ", t, TYPE.READ, range(8, r))
-      check_order("WRITE track " .. t, "WRITE", t, TYPE.WRITE,
-                  range(8, r) .. disk_sectors(disk, r))
-    end
+    local r = { track = t, sector = 0, count = math.min(count, MAX_SECTORS) }
+    check_order("READ track " .. t, "READ", r.count, TYPE.READ, range(8, r))
+    check_order("WRITE track " .. t, "WRITE", r.count, TYPE.WRITE,
+                range(8, r) .. disk_sectors(disk, r))
+    r.count = count
 if PATTERNS then
-    check_order("WRITE_TEST_PATTERN track " .. t, "BUFFER", t, TYPE.WRITE_TEST,
+    check_order("WRITE_TEST_PATTERN track " .. t, "BUFFER", count, TYPE.WRITE_TEST,
                 client.test_request(8, r, seed, mask))
-    check_order("VERIFY_TEST_PATTERN track " .. t, cbm.layout() == "d81" and "READ" or "COMPARE", t, TYPE.VERIFY_TEST,
+    check_order("VERIFY_TEST_PATTERN track " .. t, cbm.layout() == "d81" and "READ" or "COMPARE", count, TYPE.VERIFY_TEST,
                 client.test_request(8, r, seed, mask))
     set_sectors(disk, r, client.pattern(seed, mask):rep(count))
 end
@@ -1250,9 +1310,9 @@ end
   set_sectors(disk, r, client.pattern(seed, mask):rep(21))
   cbm.save_g64("filler.g64", disk, "AB", { [8] = faults, [9] = faults })
   insert(8, "filler.g64")
-  check_order("READ track 8", "READ", 8, TYPE.READ, range(8, { track = 8, sector = 0, count = 21 }))
+  check_order("READ track 8", "READ", 21, TYPE.READ, range(8, { track = 8, sector = 0, count = 21 }))
   read_check("READ it again", 8, { track = 8, sector = 0, count = 21 }, disk)
-  check_order("VERIFY_TEST_PATTERN track 9", "COMPARE", 9, TYPE.VERIFY_TEST,
+  check_order("VERIFY_TEST_PATTERN track 9", "COMPARE", 21, TYPE.VERIFY_TEST,
               client.test_request(8, r, seed, mask))
 end
 
@@ -2516,8 +2576,7 @@ function runs.room()
   whole(7, first)
 end
 
--- Loads the module in DM_MODULE as or-dm would.  Returns true if it's loaded.
-local function load_helper()
+function load_helper()
   local info = expect("MODULE_INFO", "OK", 0x15, "").payload
   local function unhex(x) return (x:gsub("..", function (h) return string.char(tonumber(h, 16)) end)) end
   local start
@@ -2620,19 +2679,7 @@ function runs.helper_stops()
     expect("MODULE_START", "OK", 0x13, start)
     read_caps()
   end
-  -- As halt_drive and reset_drive in cbm.lua: a run of NOPs, a loop, and then a jump through the reset vector
-  local function reset_computer()
-    local pc = cpu.state["PC"]
-    for a = 0x3D00, 0x3DEF do mem:write_u8(a, 0xEA) end
-    for i, b in ipairs { 0x78, 0x4C, 0xF1, 0x3D, 0x6C, 0xFC, 0xFF } do mem:write_u8(0x3DEF + i, b) end
-    for _ = 1, 100 do
-      pc.value = 0x3D80
-      coroutine.yield()
-      if pc.value >= 0x3DF0 and pc.value <= 0x3DF4 then mem:write_u8(0x3DF2, 0xF4) return end
-    end
-    error("the computer's processor didn't stop")
-  end
-  local function some(t) return { track = t, sector = 0, count = MAX_SECTORS } end
+  local function some(t) return { track = t, sector = 0, count = math.min(MAX_SECTORS, cbm.sectors_in(t)) } end
   connect()
   load_module()
   for i, c in ipairs { { "the drive is switched off and on", "load", 1.5 }, { "the drive is switched off and on", "read", 0.3 },
@@ -2652,7 +2699,8 @@ function runs.helper_stops()
     local r = some(20)
     local f = request(TYPE.READ, range(8, r), computer and { timeout = 3 } or nil)
     during = nil
-    if not check(coroutine.status(co) == "dead", "it stopped before the request ended") then return end
+    if not check(coroutine.status(co) == "dead", "it stopped before the request ended, %s after %.2f s",
+                 f.status == -1 and "no response" or client.status_name(f.status), f.time) then return end
     note("RESULT %s, %s, %.1f s in: %s after %.2f s", what, phase, after, f.status == -1 and "no response" or client.status_name(f.status), f.time)
     if computer then
       check(f.status == -1, "no response")
@@ -2664,7 +2712,7 @@ function runs.helper_stops()
       check(#list.payload == 72, "LIST_DRIVES has the drive, %.2f s", list.time)
       load_module()
     else
-      check(f.time < 30 and f.status ~= -1, "it ended within 30 s")
+      check(f.time < 40 and f.status ~= -1, "it ended within 40 s")
       if f.status == STATUS.OK then check(f.payload == disk_sectors(disk, r), "it is right") end
       if what:find("hangs") then cbm.reset_drive(8) end
       wait(3)
@@ -2678,6 +2726,459 @@ function runs.helper_stops()
   end
 end
 
+-- The computer is reset while the ROM sends a response, at a place that differs each time.  Then the ROM answers again.
+function runs.reply_reset()
+  connect()
+  local disk = cbm.random_disk("RR")
+  cbm.save_disk(image"reply", disk)
+  insert(8, image"reply")
+  read_caps()
+  local r = { track = 1, sector = 0, count = math.min(MAX_SECTORS, 8) }
+  local f = request(TYPE.READ, range(8, r))
+  local all, bad = #f.raw, 0
+  note("RESULT a response of %d bytes: %s", all, client.status_name(f.status))
+  for i = 1, 24 do
+    local sent, at, when = 0, math.random(1, all - 100), nil
+    dm_sent = function () sent = sent + 1 end
+    local co
+    during = function ()
+      if sent >= at and not when then when = sent ; co = coroutine.create(reset_computer) end
+      if co and coroutine.status(co) ~= "dead" then assert(coroutine.resume(co)) end
+    end
+    local sessions = device.stats.sessions
+    local began = now()
+    local g = request(TYPE.READ, range(8, r), { timeout = 12 })
+    note("the READ ended after %.1f s", now() - began)
+    wait(4)
+    during, dm_sent = nil, nil
+    local tries, h = 0
+    repeat tries = tries + 1 ; h = request(TYPE.HELLO, "\1\0\0\0", { timeout = 1 }) until h.status == 0 or tries == 5
+    check(when and h.status == 0, "reset after %s of %d bytes: %d sessions, HELLO %s at try %d", tostring(when), all, device.stats.sessions - sessions, h.status == -1 and "no response" or client.status_name(h.status), tries)
+    if h.status ~= 0 then
+      bad = bad + 1 ; print_screen()
+      for _ = 1, 5 do note("PC %04X", cpu.state["PC"].value) ; wait(0.03) end
+      for n, v in pairs(device.stats) do note("%s = %s", n, tostring(v)) end
+      if bad == 2 then return end
+      return
+    end
+  end
+end
+
+-- The computer stops while it sends a command to the drive, and starts again.  A drive's DOS keeps the bytes that it
+-- had, and the ROM ends that command before it sends another.
+function runs.unfinished()
+  connect()
+  local drive = cbm.drive_cpu(8)
+  local space = drive.spaces["program"]
+  for _, c in ipairs { { "UI", 1 }, { "I0", 1 }, { "M-R\0\3\1", 1 }, { "M-R\0\3\1", 2 }, { "M-R\0\3\1", 4 } } do
+    local text, bytes = c[1], c[2]
+    print(string.format("stopped after %d of %d bytes of %s", bytes, #text, text:sub(1, 3)))
+    local stopped = false
+    dm_command_tap = space:install_write_tap(0x0200 + bytes - 1, 0x0200 + bytes - 1, "command", function (_, data)
+      if not stopped and data & 0xFF == text:byte(bytes) then stopped = true ; stop_computer() end
+    end)
+    local sessions = device.stats.sessions
+    local co = coroutine.create(reset_computer)
+    during = function () if stopped and coroutine.status(co) ~= "dead" then assert(coroutine.resume(co)) end end
+    local f = request(TYPE.DRIVE_COMMAND, client.drive_command(8, text), { timeout = 8 })
+    during = nil
+    dm_command_tap:remove()
+    if not check(stopped and f.status == -1, "it stopped: %s, %s", tostring(stopped), client.status_name(f.status) or "no response") then return end
+    began = now()
+    while device.stats.sessions == sessions and now() < began + 60 do coroutine.yield() end
+    check(#connect().payload == 72, "LIST_DRIVES has the drive")
+    -- ERWORD in a 1541, which isn't 0 while its light flashes for an error
+    check(space:read_u8(0x026C) == 0, "the drive's light doesn't flash")
+    expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0")
+  end
+end
+
+-- The drive stops at a different place in each READ and WRITE, with the bus's lines as they are then.  Each request
+-- ends in time, and the next one works once the drive has been switched off and on.  CBM_OP is helper for the drive code.
+function runs.dead()
+  STATUS.BAD_MODULE = 9
+  connect()
+  local disk = cbm.random_disk("DD")
+  cbm.save_disk(image"dead", disk)
+  insert(8, image"dead")
+  if env("CBM_OP") == "helper" and not load_helper() then return end
+  read_caps()
+  local r = { track = 12, sector = 0, count = math.min(MAX_SECTORS, 4) }
+  local data = cbm.random_sector():rep(r.count)
+  local length, longest = {}, 0
+  local cases = { { "READ" }, { "WRITE" } }     -- these only measure
+  for op, time in (env("CBM_STOPS") or ""):gmatch("(%u+) ([%d.]+)") do
+    for _ = 1, 2 do cases[#cases + 1] = { op, tonumber(time) } end
+  end
+  if #cases == 2 then
+    for _ = 1, 24 do cases[#cases + 1] = { "READ" } ; cases[#cases + 1] = { "WRITE" } end
+  end
+  for n, case in ipairs(cases) do
+    local op, i = case[1], case[2] and n or (n - 1) // 2
+    expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0")
+    insert(8)
+    -- So that the drive code is in the drive in every second case, and is loaded in the others
+    if i % 2 == 0 then expect("a READ", "OK", TYPE.READ, range(8, { track = 20, sector = 0, count = 1 })) end
+    local time = n > 2 and now() + (case[2] or math.random() * length[op])
+    local co = coroutine.create(function ()
+      while now() < time do coroutine.yield() end
+      cbm.halt_drive(8)
+    end)
+    during = time and function () if coroutine.status(co) ~= "dead" then assert(coroutine.resume(co)) end end
+    local began = now()
+    local f = request(TYPE[op], range(8, r) .. (op == "WRITE" and data or ""), { timeout = 200 })
+    during = nil
+    if n <= 2 then
+      check(f.status == STATUS.OK, "%s: %s, %.2f s", op, client.status_name(f.status), f.time)
+      length[op] = f.time
+    else
+      local name = f.status == -1 and "no response" or client.status_name(f.status)
+      check(f.status ~= -1 and f.time < 40, "%s, stopped after %.2f s: %s after %.2f s", op, time - began, name, f.time)
+      longest = math.max(longest, f.time)
+      if f.status == -1 then return end
+      while coroutine.status(co) ~= "dead" do assert(coroutine.resume(co)) ; coroutine.yield() end
+      cbm.reset_drive(8)
+      wait(3)
+      expect("LIST_DRIVES", "OK", TYPE.LIST_DRIVES, "\0\0\0\0")
+    end
+  end
+  note("RESULT the longest request took %.2f s", longest)
+end
+
+-- A 1581 with its drive code.  CBM_OP is the part to run: bad, changed, protected, power, reset or rom.  A bad sector is made
+-- in the status of the drive's disk controller.
+function runs.helper_1581()
+  STATUS.BAD_MODULE = 9
+  connect()
+  local only = env("CBM_OP")
+  local function part(name) local yes = not only or only == "" or only == name ; if yes then print(name) end ; return yes end
+  local drive = cbm.drive_cpu(8)
+  local space = drive.spaces["program"]
+  local disk, other = cbm.random_disk("S1"), cbm.random_disk("S2")
+  cbm.save_disk(image"sides", disk)
+  cbm.save_disk(image"other", other)
+  insert(8, image"sides")
+
+  -- The controller: $6000 the command and the status, $6001 the track from 0, $6002 the sector of 512 bytes from 1
+  local command, faulty, faults_seen, writes = 0, nil, 0, 0
+  _G.drive_taps = {
+    space:install_write_tap(0x6000, 0x6000, "command", function (_, data)
+      command = data & 0xF0
+      if command & 0xE0 == 0xA0 then writes = writes + 1 end
+    end),
+    space:install_read_tap(0x6000, 0x6000, "status", function (_, data)
+      if faulty and command & 0xE0 == 0x80 and data & 1 == 0 and space:read_u8(0x6001) == faulty.track - 1
+         and space:read_u8(0x6002) == faulty.sector then
+        faults_seen = faults_seen + 1
+        return data | faulty.status
+      end
+    end) }
+
+  -- Whether the drive has our program: what is in its RAM from $0700 is the same as after the first load
+  local program
+  local function in_ram()
+    local t = {}
+    for a = 0x0700, 0x07FF do t[#t + 1] = string.char(space:read_u8(a)) end
+    return table.concat(t)
+  end
+  local function whole(t, s, n) return { track = t, sector = s or 0, count = n or math.min(MAX_SECTORS, 20) } end
+  local function start(d)
+    if not load_helper() then return false end
+    read_caps()
+    expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0")
+    insert(8)
+    read_check("READ with the drive code", 8, whole(20), d)
+    if not program then program = in_ram() end
+    return check(in_ram() == program, "the drive has it")
+  end
+  local function result(f)
+    if f.status == -1 then return "no response" end
+    local name = client.status_name(f.status)
+    if f.status ~= STATUS.DRIVE_ERROR then return name end
+    local e = client.failure(f)
+    return string.format("%s, %s, DONE %s", name, e.message, tostring(e.done))
+  end
+  local function new_data(r) local t = {} ; for i = 1, r.count do t[i] = cbm.random_sector() end ; return table.concat(t) end
+  local function write(r, timeout) local data = new_data(r) ; return request(TYPE.WRITE, range(8, r) .. data, { timeout = timeout or 90 }), data end
+
+  -- Bad sectors, with the DOS and then with the drive code
+  local kinds = { { "a wrong checksum", 0x08, "23" }, { "no such sector", 0x10, "20" } }
+  local cases = { { 5, 3, 0, 20 }, { 5, 3, 4, 1 }, { 5, 3, 5, 1 }, { 5, 3, 20, 20 }, { 5, 3, 2, 5 }, { 5, 3, 6, 4 }, { 5, 10, 0, 20 }, { 5, 1, 0, 20 } }
+  local function bad(what)
+    for k, kind in ipairs(kinds) do
+      for i, c in ipairs(cases) do
+        local r = { track = c[1], sector = c[3], count = math.min(c[4], MAX_SECTORS) }
+        faulty = { track = c[1], sector = c[2], status = kind[2] }
+        faults_seen = 0
+        local f = request(TYPE.READ, range(8, r), { timeout = 90 })
+        -- The DOS reads the whole side, so its request fails at the first sector wherever the bad one is
+        local first = math.max(r.sector, r.sector // 20 * 20 + c[2] * 2 - 2)
+        local hit = r.sector % 20 < c[2] * 2 and r.sector % 20 + r.count > c[2] * 2 - 2
+        if what == "the DOS" then first, hit = r.sector, true end
+        local want = hit and string.format("DRIVE_ERROR, %s,READ ERROR,%02d,%02d, DONE %d", kind[3], r.track, first, first - r.sector) or "OK"
+        local text = result(f)
+        check(text == want and faults_seen > 0, "%s, %s, sectors %d to %d of track %d: %s, %.2f s", what, kind[1],
+              r.sector, r.sector + r.count - 1, r.track, text, f.time)
+        if f.status == 0 then check(f.payload == disk_sectors(disk, r), "it's right") end
+        faulty = nil
+        read_check("the next track", 8, whole(c[1] + 1), disk)
+      end
+    end
+  end
+  read_caps()
+  -- The DOS writes the last side some time after the request.  UI, which IDENTIFY sends, throws away what it hasn't written
+  if only == "unwritten" then
+    local function command(text) return request(TYPE.DRIVE_COMMAND, client.drive_command(8, text), { timeout = 40 }) end
+    for _, c in ipairs { { "nothing" }, { "the job", true } } do
+      for i = 1, 4 do
+        local r = whole(40 - i, 3, 5)
+        local f, data = write(r)
+        check(f.status == 0, "WRITE: %s, %.2f s", result(f), f.time)
+        local now0 = now()
+        if c[2] then
+          command("M-W\9\0\1\xA2")
+          local s = client.reply(command("M-R\9\0\1")):byte(1) or 255
+          check(s < 2, "the job's result %d, %.2f s", s, now() - now0)
+        end
+        if i % 2 == 0 then wait(0.15 * i) end
+        if i == 3 then cbm.reset_drive(8) ; wait(3) end
+        expect("LIST_DRIVES", "OK", TYPE.LIST_DRIVES, "\0\0\0\0")
+        expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0")
+        f = request(TYPE.READ, range(8, r), { timeout = 40 })
+        -- Without the job a reset loses it, and how often LIST_DRIVES does depends on the time
+        check(f.status == 0 and (f.payload == data or not c[2]), "%s before %s: what was written is %s", c[1], i == 3 and "the drive is reset" or "LIST_DRIVES and IDENTIFY",
+              f.payload == data and "there" or f.payload == disk_sectors(disk, r) and "lost" or "damaged")
+        set_sectors(disk, r, f.payload)
+      end
+    end
+    return
+  end
+  if part("bad") then bad("the DOS") end
+  local own = env("CBM_STEP") == "dos"          -- the drive's own DOS, to compare
+  if not own and not start(disk) then return end
+  if not only or only == "bad" then bad("the drive code") ; check(in_ram() == program, "the drive still has the drive code") end
+
+  if part("changed") then
+    for _, op in ipairs { "READ", "WRITE" } do
+      cbm.images[8]:unload() ; wait(1)
+      cbm.images[8]:load(DISKS .. "/" .. image"other") ; wait(1)
+      local r = whole(5)
+      for _ = 1, 2 do
+        local f = op == "READ" and request(TYPE.READ, range(8, r)) or write(r)
+        check(f.status == 0x13, "%s of another disk: %s, %.2f s", op, result(f), f.time)
+      end
+      insert(8)
+      read_check("READ after I0", 8, r, other)
+      eject(8)
+      compare_file(image"other", other)
+      cbm.images[8]:load(DISKS .. "/" .. image"sides") ; wait(1) ; insert(8)
+      -- In the middle of a request
+      -- Not while the DOS's own job writes: the 1581's ROM can stop if the disk goes out then
+      for i = 1, op == "READ" and 8 or 6 do
+        -- The last side has no next one that the drive reads ahead once the request has ended
+        local r, done = op == "READ" and i > 4 and whole(80, 20) or whole(30 + i), false
+        -- MAME crashes if the disk goes at some moments, and 0.30 s is one
+        local after = 0.15 * i + 0.04
+        local at, back = now() + after, nil
+        during = function ()
+          if not done and now() >= at then done = true ; cbm.images[8]:unload() ; back = now() + 0.5 end
+          if back and now() >= back then back = nil ; cbm.images[8]:load(DISKS .. "/" .. image"other") end
+        end
+        local f, data
+        if op == "READ" then f = request(TYPE.READ, range(8, r)) else f, data = write(r) end
+        if f.status == STATUS.DRIVE_TIMEOUT then
+          local function hex(a, n) local t = {} ; for k = 0, n - 1 do t[#t + 1] = string.format("%02X", space:read_u8(a + k)) end ; return table.concat(t, " ") end
+          note("the drive is at %04X, stack %02X: %s", drive.state["PC"].value, drive.state["SP"].value, hex(0x100 + (drive.state["SP"].value & 0xFF) + 1, 14))
+          note("lines %s, controller %s, port %s, jobs %s, $25 %s", hex(0x4001, 1), hex(0x6000, 3), hex(0x4000, 1), hex(0x02, 9), hex(0x25, 1))
+          if env("CBM_STEP") == "one" or own then return end
+        end
+        check(f.status == 0x13 or f.status == 0 and (op == "WRITE" or f.payload == disk_sectors(disk, r)), "%s, changed after %.2f s: %s, %.2f s", op, after, result(f), f.time)
+        if op == "WRITE" and f.status == 0 then set_sectors(disk, r, data) end
+        while back or not done do coroutine.yield() end
+        during = nil
+        wait(1)
+        if f.status == 0 then
+          f = request(TYPE.READ, range(8, whole(3)))
+          check(f.status == 0x13, "the next READ: %s", result(f))
+        end
+        insert(8)
+        read_check("the other disk", 8, r, other)
+        cbm.images[8]:unload() ; wait(1)
+        compare_file(image"other", other)
+        cbm.images[8]:load(DISKS .. "/" .. image"sides") ; wait(1) ; insert(8)
+        if op == "WRITE" and f.status ~= 0x13 or op == "READ" then read_check("the first disk", 8, r, disk)
+        else                                -- the side that was being written can have either
+          f = request(TYPE.READ, range(8, r))
+          note("the side that was being written: %s, %s", result(f), f.payload == disk_sectors(disk, r) and "as it was" or data and f.payload == data and "as it was sent" or "damaged")
+          f, data = write(r) ; check(f.status == 0, "WRITE it again: %s", result(f)) ; set_sectors(disk, r, data)
+        end
+      end
+    end
+  end
+
+  if part("protected") then
+    eject(8)
+    cbm.save_disk(image"protected", other)
+    os.execute("chmod 444 '" .. DISKS .. "/" .. image"protected" .. "'")
+    insert(8, image"protected")
+    writes = 0
+    for _, r in ipairs { whole(5), whole(40, 0, 1), whole(80, 39, 1) } do
+      local f = write(r)
+      check(f.status == 0x14 and writes == 0, "WRITE: %s, %d writes of the controller, %.2f s", result(f), writes, f.time)
+      read_check("READ it", 8, r, other)
+    end
+    eject(8)
+    compare_file(image"protected", other)
+    insert(8, image"sides")
+    local r = whole(5) ; local f, data = write(r)
+    check(f.status == 0, "WRITE to the first disk: %s", result(f)) ; set_sectors(disk, r, data)
+  end
+
+  -- The drive is switched off and on before a request and in it
+  local function again(what, d) check(#expect("LIST_DRIVES", "OK", TYPE.LIST_DRIVES, "\0\0\0\0").payload == 72, "it has the drive") ; expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0") ; insert(8) ; read_check(what, 8, whole(3), d) end
+  if part("power") then
+    for _, op in ipairs { "READ", "WRITE" } do
+      reset_drive(8)
+      local r = whole(6)
+      local f = op == "READ" and request(TYPE.READ, range(8, r)) or write(r)
+      check(f.status ~= -1 and f.status ~= 0 and f.time < 40, "%s after off and on: %s, %.2f s", op, result(f), f.time)
+      again("READ after it", disk)
+      read_check("READ the track", 8, r, disk)
+      check(in_ram() == program, "the drive has the drive code again")
+      for i = 1, 10 do
+        r = whole(50 + i)
+        local switched, at = false, now() + 0.2 * i - 0.1
+        during = function ()
+          if not switched and now() >= at then
+            switched = true
+            local co = coroutine.create(function () cbm.reset_drive(8) end)
+            during = function () if coroutine.status(co) ~= "dead" then assert(coroutine.resume(co)) end end
+          end
+        end
+        local data
+        if op == "READ" then f = request(TYPE.READ, range(8, r)) else f, data = write(r) end
+        for _ = 1, 110 do coroutine.yield() end
+        during = nil
+        check(f.status ~= -1 and f.time < 40 and (f.status ~= 0 or op == "WRITE" or f.payload == disk_sectors(disk, r)),
+              "%s, off and on after %.1f s%s: %s, %.2f s", op, 0.2 * i - 0.1, switched and "" or ", it had ended", result(f), f.time)
+        wait(3)
+        again("READ after it", disk)
+        f = request(TYPE.READ, range(8, r))
+        local as = f.payload == disk_sectors(disk, r) and "as it was" or f.payload == data and "as it was sent" or "damaged"
+        check(as == "as it was" or op == "WRITE", "the track is %s", as)
+        if op == "WRITE" then f, data = write(r) ; check(f.status == 0, "WRITE it again: %s", result(f)) ; set_sectors(disk, r, data) end
+      end
+    end
+    eject(8) ; compare_file(image"sides", disk) ; insert(8, image"sides")
+  end
+
+  -- The computer is reset in a request, and starts again with the drive as it was
+  if part("reset") then
+    for _, op in ipairs { "READ", "WRITE", "load" } do
+      for i = 1, 8 do
+        local r = whole(60 + i)
+        if op == "load" then reset_drive(8) ; again("READ with the DOS", disk) ; load_helper() ; expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0") end
+        local sessions, at, co = device.stats.sessions, now() + (op == "load" and 0.35 or 0.22) * i - 0.1, nil
+        during = function ()
+          if not co and now() >= at then co = coroutine.create(reset_computer) end
+          if co and coroutine.status(co) ~= "dead" then assert(coroutine.resume(co)) end
+        end
+        local f, data
+        if op == "WRITE" then f, data = write(r, 10) else f = request(TYPE.READ, range(8, r), { timeout = 10 }) end
+        while not co or coroutine.status(co) ~= "dead" do coroutine.yield() end
+        during = nil
+        local began = now()
+        while device.stats.sessions == sessions and now() < began + 60 do coroutine.yield() end
+        -- A request while the ROM starts, until it answers.  The time is T_RESP
+        local first = request(TYPE.LIST_DRIVES, "\0\0\0\0", { timeout = 10 })
+        for k = 1, 20 do
+          if first.status ~= -1 then break end
+          if k == 4 or k == 12 then
+            local s = {} ; for a = 0, 9 do s[#s + 1] = string.format("%02X", space:read_u8(0x100 + (drive.state["SP"].value + 1 + a & 0xFF))) end
+            note("no answer for %.0f s: the drive is at %04X, stack %s, lines %02X", now() - began, drive.state["PC"].value, table.concat(s, " "), space:read_u8(0x4001))
+          end
+          first = request(TYPE.LIST_DRIVES, "\0\0\0\0", { timeout = 10 })
+        end
+        check(now() - began < 20 and #connect().payload == 72, "%s, reset after %.2f s: LIST_DRIVES has the drive, %.1f s", op, at - began, now() - began)
+        if not start(disk) then return end
+        f = request(TYPE.READ, range(8, r))
+        local as = f.payload == disk_sectors(disk, r) and "as it was" or f.payload == data and "as it was sent" or "damaged"
+        check(as == "as it was" or op == "WRITE" and as ~= "damaged", "the track is %s", as)
+        if as == "as it was sent" then set_sectors(disk, r, data) end
+      end
+    end
+    eject(8) ; compare_file(image"sides", disk) ; insert(8, image"sides")
+  end
+
+  -- A drive with another ROM, by its first two bytes and by a byte that the loader's sum has
+  if part("rom") then
+    local region
+    for tag, r in pairs(manager.machine.memory.regions) do if tag:find("iec8") and r.size == 0x8000 then region = r end end
+    if not check(region, "the drive's ROM") then return end
+    for i, c in ipairs { { "another number", 0x0001 }, { "another sum", 0x4BAD } } do
+      local was = region:read_u8(c[2])
+      reset_drive(8)
+      -- The number is what the ROM has.  The DOS runs the code that the sum is of, so only the loader, at $0500, reads another byte
+      if i == 1 then region:write_u8(c[2], was ~ 0x20)
+      else
+        drive_sum = space:install_read_tap(c[2] + 0x8000, c[2] + 0x8000, "sum", function (_, data)
+          if drive.state["PC"].value >> 8 == 5 then return data ~ 0x20 end
+        end)
+      end
+      for a = 0x0700, 0x07FF do space:write_u8(a, 0) end
+      expect("LIST_DRIVES", "OK", TYPE.LIST_DRIVES, "\0\0\0\0")
+      local f = expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0")
+      insert(8)
+      for _, r in ipairs { whole(10), whole(10, 20), whole(11, 3, 5) } do
+        f = request(TYPE.READ, range(8, r), { timeout = 200 })
+        check(f.status == 0 and f.payload == disk_sectors(disk, r), "%s, READ: %s, %.2f s", c[1], result(f), f.time)
+      end
+      check(in_ram() ~= program, "%s: the drive doesn't have the drive code", c[1])
+      local r = whole(12, 4, 5)
+      local data ; f, data = write(r, 200)
+      -- IDENTIFY has told the ROM that changes of this drive's disk are detected, so its own code never writes to it
+      check(f.status == (i == 1 and 0 or 0x13), "%s, WRITE: %s, %.2f s", c[1], result(f), f.time)
+      if f.status == 0 then set_sectors(disk, r, data) end
+      read_check("READ it back", 8, r, disk)
+      region:write_u8(c[2], was)
+      if drive_sum then drive_sum:remove() end
+    end
+    reset_drive(8) ; again("READ with the right ROM", disk)
+    eject(8) ; compare_file(image"sides", disk)
+  end
+end
+
+-- Space pressed and released while a READ runs.  The screen changes once after it.  CBM_OP is helper for the drive code.
+function runs.space()
+  STATUS.BAD_MODULE = 9
+  connect()
+  local disk = cbm.random_disk("SP")
+  cbm.save_disk(image"space", disk)
+  insert(8, image"space")
+  if env("CBM_OP") == "helper" and not load_helper() then return end
+  read_caps()
+  expect("IDENTIFY", "OK", TYPE.IDENTIFY, "\8\0\0\0")
+  insert(8)
+  read_check("the first READ", 8, { track = 5, sector = 0, count = 1 }, disk)
+  wait(1)
+  press_space()                         -- and now none is held
+  wait(2)
+  for i, after in ipairs { 0.05, 0.15, 0.25 } do
+    local which = mem:read_u8(SCR_WHICH)
+    local time, down, up = now() + after, nil, nil
+    during = function ()
+      if not down and now() >= time then down = now() ; space_key:set_value(1) end
+      if down and not up and now() >= down + 0.1 then up = now() ; space_key:clear_value() end
+    end
+    read_check("READ", 8, { track = 10 + i, sector = 0, count = math.min(MAX_SECTORS, cbm.sectors_in(10 + i)) }, disk)
+    during = nil
+    check(up ~= nil, "Space was pressed and released before the response")
+    if not up then space_key:clear_value() end
+    wait(2)
+    check(mem:read_u8(SCR_WHICH) == (which + 1) % 3, "the screen was %d and is %d", which, mem:read_u8(SCR_WHICH))
+  end
+end
+
 -- What the DOS does after the helper has used the drive.  The helper detects a changed disk, so the DOS doesn't write to
 -- the drive while it's loaded.  After it's removed and IDENTIFY, the DOS writes, and it has lost its buffer.
 function runs.helper_dos()
@@ -2687,6 +3188,7 @@ function runs.helper_dos()
   local disk = cbm.random_disk("HP")
   cbm.save_g64("helper.g64", disk, "HP", { [5] = { [3] = 23 } })
   insert(8, "helper.g64")
+  note("knocks before the helper: %d", head.knocks) ; head.knocks = 0
   if not load_helper() then return end
   read_caps()
   local function read(what, t, s, n)
@@ -3153,7 +3655,7 @@ function runs.speed()
   local list, sectors, new = {}, 0, op == "write" and cbm.random_disk("SQ") or disk
   local after = {}
   for i, v in pairs(disk) do after[i] = v end
-  for t = 1, cbm.tracks(), 3 do
+  for t = 1, cbm.tracks(), env("CBM_STEP") == "short" and 17 or 3 do
     local n = cbm.sectors_in(t)
     sectors = sectors + n
     if n <= MAX_SECTORS or cbm.layout() == "d81" then

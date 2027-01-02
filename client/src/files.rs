@@ -288,6 +288,10 @@ pub struct Session {
     cwd: Option<Loc>,
     yes: bool,
     editor: Option<DefaultEditor>,
+    /// The directories that a command is inside while it copies a tree.
+    inside: Vec<u32>,
+    /// Set while `rm` runs.
+    deleting: bool,
 }
 
 /// `message` about `path`. A path that ends in a colon, for example `DH0:`,
@@ -349,6 +353,8 @@ impl Session {
             write_protected: false,
             volumes: Vec::new(),
             cwd: None,
+            inside: Vec::new(),
+            deleting: false,
             yes: false,
             editor: None,
         };
@@ -521,7 +527,10 @@ impl Session {
             self.volumes[part] = Some(r);
         }
         match self.volumes[part].as_mut().unwrap() {
-            Ok(f) => Ok(f.as_mut()),
+            Ok(f) => {
+                f.end_loops(self.deleting);
+                Ok(f.as_mut())
+            }
             Err(e) => Err(e.clone()),
         }
     }
@@ -827,6 +836,7 @@ impl Session {
                 | FileCommand::Mv(_)
                 | FileCommand::Validate
         );
+        self.inside.clear();
         if changes && self.write_protected {
             return Err(format!("{}: write-protected", self.name()));
         }
@@ -1146,6 +1156,7 @@ impl Session {
         options: &Typed,
         taken: &mut HashSet<PathBuf>,
     ) -> Result<(), String> {
+        self.enter(src)?;
         if dest.exists() && !dest.is_dir() {
             return Err(format!("{}: not a directory", dest.display()));
         }
@@ -1155,7 +1166,21 @@ impl Session {
         let mut entries = r.map_err(|e| self.fail(src, &e))?;
         self.sort(src.part, &mut entries);
         let entries = entries.into_iter().map(|e| (self.child(src, &e.name), e)).collect();
-        self.get_entries(entries, dest, yes, true, options, taken)
+        self.get_entries(entries, dest, yes, true, options, taken)?;
+        self.inside.pop();
+        Ok(())
+    }
+
+    /// Goes into the directory `dir` to copy what is in it.
+    fn enter(&mut self, dir: &Loc) -> Result<(), String> {
+        let names = dir.names();
+        let id = self.fs(dir.part)?.directory_id(&names).map_err(|e| self.fail(dir, &e))?;
+        if self.inside.contains(&id) {
+            let e = io::Error::new(io::ErrorKind::InvalidData, "the directory is damaged");
+            return Err(self.fail(dir, &e));
+        }
+        self.inside.push(id);
+        Ok(())
     }
 
     /// Copies files to the PC directory `dest`. Directories are copied if
@@ -1390,6 +1415,8 @@ impl Session {
 
     /// `cp` from the disk of another session to this one's.
     pub fn copy_from(&mut self, source: &mut Session, a: &CpArgs) -> Result<(), String> {
+        self.inside.clear();
+        source.inside.clear();
         if self.write_protected {
             return Err(format!("{}: write-protected", self.name()));
         }
@@ -1566,6 +1593,7 @@ impl Session {
         e: &Entry,
         a: &CpArgs,
     ) -> Result<(), String> {
+        source_of(self, other).enter(src)?;
         let (dest, there) = self.destination(dest.clone())?;
         let dest = &dest;
         match there {
@@ -1619,10 +1647,18 @@ impl Session {
                 }
             }
         }
+        source_of(self, other).inside.pop();
         Ok(())
     }
 
     fn rm(&mut self, a: &RmArgs) -> Result<(), String> {
+        self.deleting = true;
+        let removed = self.removed(a);
+        self.deleting = false;
+        removed
+    }
+
+    fn removed(&mut self, a: &RmArgs) -> Result<(), String> {
         if let Some(found) = self.select(&a.path)? {
             return self.rm_selected(found, a);
         }
@@ -1937,6 +1973,15 @@ mod cbm_tests;
 
 #[cfg(all(test, unix))]
 mod list_tests;
+
+#[cfg(test)]
+mod damage_tests;
+
+#[cfg(test)]
+mod damaged_rm_tests;
+
+#[cfg(test)]
+mod stop_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

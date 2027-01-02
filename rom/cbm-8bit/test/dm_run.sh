@@ -20,7 +20,8 @@
 #   drives      LIST_DRIVES, IDENTIFY, DRIVE_COMMAND and COPY_TRACK with two drives, and a
 #               drive that stops answering
 #   sectors     READ, WRITE, and requests that aren't allowed
-#   hung        Four drives, one of which stops answering
+#   hung        Four drives, one of which stops answering.  hung.3 has three modules that use the
+#               bus until their time has run out, and hung.helper the drive code
 #   patterns    The test patterns, a drive that was switched off and on, and a C64's border
 #   format      FORMAT_TRACK, and tracks 36 to 40
 #   head        How often a 1541's head is driven against its stop
@@ -42,11 +43,17 @@
 #   cartridge   A C64 with an 8 KB cartridge at $8000, and two drives.  cartridge.16 has 16 KB,
 #               which is in the BASIC ROM's place too, so the combined image can't find One ROM
 #   modules     The requests for modules, without a module
+#   unfinished  The computer stops while it sends a command, and starts again
+#   reply_reset The computer is reset while the ROM sends a response
+#   dead        A drive that stops at 24 places in a READ and a WRITE.  dead.helper has the drive code
+#   space       Space pressed during a READ.  space.helper has the drive code
 #   room        MAX_DATA as a module is loaded and removed.  room.3F, room.24 and room.40 set
 #               the module's first page in a VIC-20's expansion RAM
 #   set         WRITE_SET and READ_SET without a module
 #   helper      Reads a disk with the drive code in rom/modules/helper.  helper.whole reads all of it
 #   helper_stops  The head's steps against its stop, with the drive code
+#   helper_1581.<part>  A 1581 with its drive code: bad sectors, a changed disk, a protected
+#               disk, power, the computer's reset, and a drive with another rom
 #   helper_dos  The drive's own DOS and the drive code, in turn
 #   helper_write  Writes a disk with the drive code.  helper_g64 has it as a G64
 #   helper_write2  Single writes, a write-protected disk, and a changed disk
@@ -57,10 +64,12 @@
 #   speed.read  The time to read a disk.  speed.read.3 sets the step between sectors, for a
 #               ROM that reads one in each request.
 #   speed.write The time to write a disk
+#               speed.read.short and speed.write.short do tracks 1, 18 and 35
 #
 # CBM_DRIVE is the drive, from 1540, 1541, 1541ii, 1570, 1571 and 1581.
 # CBM_PLACE=basic has image 2 in the BASIC ROM's place, and not in a slot.
 # CBM_SNAP=1 saves the snapshots the screen run takes.
+# CBM_STOPS is the cases of dead, for example "READ 1.11,WRITE 0.39", with the seconds into the request.
 # CBM_SEED is the seed for the random data, 1 by default.
 # CBM_SECONDS is the emulated seconds before MAME stops, 20000 by default.
 # MAME is the MAME program to run, mame by default.
@@ -223,8 +232,22 @@ for name in $CBM_RUNS; do
     room.*)
         python3 -B "$modules/test/example.py" "$CBM_LABELS" "$3/dm_build.inc" "${name#room.}" "$work/$name.module"
         ;;
-    helper*|slot)
-        python3 -B "$modules/helper/build.py" "$work/$name-helper" $system $page "$CBM_LABELS" > "$work/$name-helper.log"
+    hung.3)
+        build=${CBM_LABELS%/*}/dm_build.inc ; [ -f "$build" ] || build="$3/dm_build.inc"
+        [ $system = c64 ] && pages="74 75 76" || pages="24 25 26"
+        python3 -B "$CBM_TEST/waits.py" $system "$CBM_LABELS" "$build" "$work/$name.module" $pages
+        ;;
+    helper*|slot|hung.helper|space.helper|dead.helper)
+        mkdir -p "$work/$name-helper"
+        if [ "$CBM_DRIVE" = 1581 ]; then
+            [ $system = c64 ] && page=0x95 || page=0x35
+            (cd "$modules" && python3 -B helper1581/build.py build/helper1581 \
+                && python3 -B module.py helper1581/helper1581.s . "$work/$name-helper") > "$work/$name-helper.log"
+            python3 -B "$modules/helper1581/test/module_json.py" "$work/$name-helper/$system.bin" $system \
+                    "$CBM_LABELS" $page "$work/$name-helper/module.json"
+        else
+            python3 -B "$modules/helper/build.py" "$work/$name-helper" $system $page "$CBM_LABELS" > "$work/$name-helper.log"
+        fi
         python3 -B "$modules/helper/test/load_file.py" "$work/$name-helper/module.json" 2 "$work/$name.module" > /dev/null
         ;;
     esac
@@ -234,7 +257,7 @@ for name in $CBM_RUNS; do
     case "$name" in
     session|image2|states|switch) set -- -iec8 "" -iec9 "" ;;
     drives)         set -- -iec8 "$drive" -iec9 "$drive" ;;
-    hung)           set -- -iec8 "$drive" -iec9 "$drive" -iec10 "$drive" -iec11 "$drive" ;;
+    hung|hung.*)    set -- -iec8 "$drive" -iec9 "$drive" -iec10 "$drive" -iec11 "$drive" ;;
     cartridge|cartridge.16)
         # The cartridge's bytes are all Z.
         size=8192 ; [ "$name" = cartridge ] || size=16384
@@ -258,12 +281,12 @@ END
         [ -z "$CBM_SNAP" ] || video="-video soft -window -nomaximize -seconds_to_run 290"
         # On macOS SDL moves the desktop to a new Space even under -video none.
         # The dummy driver prevents that.
-        SDL_VIDEODRIVER=dummy \
+        SDL_VIDEODRIVER=dummy TEST_LUA="$CBM_TEST/dm_test.lua" \
         "$MAME" "$CBM_TARGET" $exp "$@" -rompath "$work/roms" \
              $video -sound none -skip_gameinfo -nothrottle \
              -cfg_directory "$work/cfg-$name" -nvram_directory "$work/nvram-$name" \
              -snapshot_directory "$work" -snapname "$name-%i" \
-             -autoboot_script "$CBM_TEST/dm_test.lua" > "$work/$name.log" 2>&1
+             -autoboot_script "$CBM_TEST/../../test/boot.lua" > "$work/$name.log" 2>&1
     ) &
 done
 wait

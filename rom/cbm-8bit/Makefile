@@ -10,7 +10,8 @@ LD       = ld65
 BUILD    = build
 MACHINES = c64 vic20
 
-DEPS     = bus_defs.s dos_defs.s ../6502/vars.s test/cbm_config.s test/copy.s
+# Prerequisites of every object.  ca65 writes the files that a source includes to a .d beside the object.
+DEPS     = Makefile
 OBJS     = plat.o drive_test.o iec.o dos.o dos_text.o
 
 .PHONY: all clean test times
@@ -20,17 +21,17 @@ all: $(patsubst %,$(BUILD)/drive_test_%.bin,$(MACHINES))
 # $(1) is the machine.
 define MACHINE_RULES
 
-$(BUILD)/$(1)/%.o: %.s $(DEPS) $(1)/iec_pins.s
+$(BUILD)/$(1)/%.o: %.s $(DEPS)
 	@mkdir -p $$(dir $$@)
-	$(AS) --cpu 6502 -I $(1) -I ../6502 -I test $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 -I $(1) -I ../6502 -I test $$< -o $$@
 
 $(BUILD)/$(1)/%.o: test/%.s $(DEPS)
 	@mkdir -p $$(dir $$@)
-	$(AS) --cpu 6502 -I . -I ../6502 -I test $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 -I . -I ../6502 -I test $$< -o $$@
 
 $(BUILD)/$(1)/%.o: test/$(1)/%.s $(DEPS)
 	@mkdir -p $$(dir $$@)
-	$(AS) --cpu 6502 -I . -I ../6502 -I test $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 -I . -I ../6502 -I test $$< -o $$@
 
 $(BUILD)/drive_test_$(1).bin: $(addprefix $(BUILD)/$(1)/,$(OBJS)) test/$(1)/drive_test.cfg
 	$(LD) -C test/$(1)/drive_test.cfg $$(filter %.o,$$^) -o $$@ \
@@ -53,3 +54,5 @@ times: all
 
 clean:
 	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

@@ -34,13 +34,8 @@ CMD_SRCS  = $(addprefix ../6502/rbcp/,slot_poke.s slot_poke_knock.s \
             exit_cmd_resp_ack.s exit_cmd_resp_restore.s get_served_slot_info.s get_pipe_capability.s get_pipe_info.s pipe_read.s pipe_write.s)
 RBCP_SRCS = $(RBCP_6502)/rbcp/rbcp_core.s $(filter-out $(addprefix %/,get_pipe_capability.s get_pipe_info.s pipe_read.s pipe_write.s),$(wildcard $(RBCP_6502)/rbcp/cmd/*.s)) $(CMD_SRCS)
 
-DEPS      = rbcp_config.s dm_config.s cbm_config.s src/plat_defs.s src/screen_defs.s \
-            $(BUILD)/screens.inc \
-            ../6502/dm_defs.s ../cbm-8bit/dos_defs.s ../cbm-8bit/bus_defs.s \
-            ../cbm-8bit/drv_defs.s ../cbm-8bit/c64/iec_pins.s ../6502/unpack.s \
-            ../6502/rbcp/rbcp_segment.s ../6502/dm_module_defs.s ../6502/dm_module_load.s \
-            ../6502/vars.s $(addprefix ../6502/,dm_caps.s dm_module_info.s dm_request.s dm_set_bits.s dm_transfer_check.s dm_run_start.s dm_elapsed.s dm_progress_send.s dm_hello.s dm_suspend_check.s dm_suspend_defs.s) \
-            $(addprefix ../cbm-8bit/,dm_drive_list.s dm_drive_failed.s dm_drives_defs.s dm_transfer.s dm_request_check.s dm_models.s) $(BUILD)/rbcp_source
+# Prerequisites of every object.  ca65 writes the files that a source includes to a .d beside the object.
+DEPS      = Makefile $(BUILD)/screens.inc $(BUILD)/rbcp_source
 
 .PHONY: all clean FORCE
 
@@ -66,7 +61,7 @@ define OBJECT_RULE
 
 $(BUILD)/$(1)/$(notdir $(2:.s=.o)): $(2) $(DEPS)
 	@mkdir -p $$(dir $$@)
-	$(AS) --cpu 6502 $(INCLUDES) --bin-include-dir $(BUILD) $(ASFLAGS_$(1)) $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 $(INCLUDES) --bin-include-dir $(BUILD) $(ASFLAGS_$(1)) $$< -o $$@
 
 endef
 
@@ -91,7 +86,7 @@ $(BUILD)/$(1)/dm_packed.bin: $(BUILD)/$(1)/image2.bin
 	python3 ../6502/tools/pack.py $$@ $(BUILD)/$(1)/dm_main.bin
 
 $(BUILD)/$(1)/boot.o: src/boot.s $(BUILD)/$(1)/dm_packed.bin $(DEPS)
-	$(AS) --cpu 6502 $(INCLUDES) -I $(BUILD)/$(1) --bin-include-dir $(BUILD)/$(1) \
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 $(INCLUDES) -I $(BUILD)/$(1) --bin-include-dir $(BUILD)/$(1) \
 	      $(ASFLAGS_$(1)) $$< -o $$@
 
 $(BUILD)/c64_dm_$(1).bin: $(BUILD)/$(1)/boot.o c64_dm_$(1).cfg
@@ -108,3 +103,5 @@ $(foreach s,$(IMAGES),$(eval $(call IMAGE_RULES,$(s))))
 
 clean:
 	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

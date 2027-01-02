@@ -9,7 +9,7 @@ def place(n):                                    # a part in the next slot can't
     r = at; at += n; return slot + r // size, r % size
 m = bytearray.fromhex(J['module']); out = []; own = place(len(m) // 256); parts = m[15]
 m[10:12] = struct.pack('<H', (1 << len(J['parts'])) - 1)
-areas = [(1, J['page'], J['total'])] + ([(2, 0xA0, 16)] if J['machine'] == 'c64' else []) + [(0x81, J['zero_page'][0], J['zero_page'][1])]
+areas = [(1, J['page'], J['total'])] + ([(2, 0xA0, 16)] if J.get('under', J['machine'] == 'c64') else []) + [(0x81, J['zero_page'][0], J['zero_page'][1])]
 for i, a in enumerate(areas): m[16 + 3 * i:19 + 3 * i] = bytes(a)
 def write(s, p, b):
     for i in range(0, len(b), 512): out.append('W %02x%02x%s' % (s, p + i // 256, b[i:i + 512].hex()))

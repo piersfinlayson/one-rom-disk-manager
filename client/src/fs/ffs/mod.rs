@@ -16,14 +16,14 @@ pub mod empty;
 pub mod hard_disk;
 pub mod list;
 pub mod rdb;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod tests;
 pub mod types;
 pub mod volume;
 
 pub use dos::DOS;
 pub use dos::{FFS_INTL, partitions};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub use dos::OFS;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -46,10 +46,10 @@ const T_DATA: u32 = 8;
 const T_LIST: u32 = 16;
 const ST_ROOT: i32 = 1;
 const ST_USERDIR: i32 = 2;
-const ST_SOFTLINK: i32 = 3;
+pub(crate) const ST_SOFTLINK: i32 = 3;
 const ST_LINKDIR: i32 = 4;
 const ST_FILE: i32 = -3;
-const ST_LINKFILE: i32 = -4;
+pub(crate) const ST_LINKFILE: i32 = -4;
 
 const MAX_NAME: usize = 30;
 /// The most soft links that are followed one after another.
@@ -199,6 +199,8 @@ pub struct Ffs {
     writable: bool,
     bitmap: Option<Bitmap>,
     device: String,
+    /// Set by `end_loops`.
+    ending: bool,
 }
 
 impl Ffs {
@@ -230,6 +232,7 @@ impl Ffs {
             bitmap: None,
             device: dev.name.clone(),
             dev,
+            ending: false,
         };
         let root = fs.header(fs.root).map_err(Damaged::in_directory(&[]))?;
         if fs.sec_type(&root) != ST_ROOT {
@@ -344,6 +347,9 @@ impl Ffs {
 
     /// `dirs` is the path of `dir`.
     fn lookup(&self, dir: u32, name: &[u8], dirs: &[&str]) -> io::Result<Option<u32>> {
+        if self.ending {
+            self.end_loop(dir, self.hash(name)).map_err(Damaged::in_directory(dirs))?;
+        }
         let d = self.header(dir).map_err(Damaged::in_directory(dirs))?;
         let mut n = get(&d, self.slot_long(self.hash(name)));
         let mut steps = 0;
@@ -363,6 +369,28 @@ impl Ffs {
             }
         }
         Ok(None)
+    }
+
+    /// Ends a hash chain that loops where it comes round, before an entry leaves it or for `rm`.
+    /// One that can't be read is left for the reader to report.
+    fn end_loop(&self, dir: u32, slot: usize) -> io::Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        let mut n = get(&self.header(dir)?, self.slot_long(slot));
+        let mut seen = HashSet::new();
+        while n != 0 {
+            stop::check()?;
+            let Ok(mut b) = self.header(n) else { return Ok(()) };
+            seen.insert(n);
+            n = self.back(&b, HASH_CHAIN);
+            if seen.contains(&n) {
+                let last = get(&b, 1);
+                self.set_back(&mut b, HASH_CHAIN, 0);
+                return self.write_header(last, &mut b);
+            }
+        }
+        Ok(())
     }
 
     fn resolve_dir(&self, path: &[&str]) -> io::Result<u32> {
@@ -471,29 +499,38 @@ impl Ffs {
     /// A file's data blocks in order, and its extension blocks.
     fn file_blocks(&self, h: &[u8]) -> io::Result<(Vec<u32>, Vec<u32>)> {
         match self.walk_file(h)? {
-            (data, ext, false) => Ok((data, ext)),
-            _ => Err(Damaged::file(None)),
+            (data, ext, None) => Ok((data, ext)),
+            (_, _, Some(e)) => Err(e),
         }
     }
 
-    /// The same, which stops at an extension block that is linked to a second time, and whether
-    /// there is one.
-    fn walk_file(&self, h: &[u8]) -> io::Result<(Vec<u32>, Vec<u32>, bool)> {
+    /// The same, which stops at an extension block that is linked to a second time or isn't on the
+    /// disk, and leaves out each data block that isn't, and the error for one of those.
+    fn walk_file(&self, h: &[u8]) -> io::Result<(Vec<u32>, Vec<u32>, Option<io::Error>)> {
+        let on_disk = |b: u32| (self.dev.reserved..self.blocks).contains(&b);
+        let off_disk = |b: u32| Damaged::file(Some(format!("block {b}")));
         let mut seen = HashSet::from([get(h, 1)]);
         let mut data = Vec::new();
         let mut ext = Vec::new();
+        let mut wrong = None;
         let mut b = h.to_vec();
         loop {
             let count = (get(&b, 2) as usize).min(self.hash_size);
             for i in 0..count {
-                data.push(get(&b, self.at(51) - i));
+                match get(&b, self.at(51) - i) {
+                    p if on_disk(p) => data.push(p),
+                    p => wrong = Some(off_disk(p)),
+                }
             }
             let next = self.back(&b, EXTENSION);
             if next == 0 {
-                return Ok((data, ext, false));
+                return Ok((data, ext, wrong));
+            }
+            if !on_disk(next) {
+                return Ok((data, ext, Some(off_disk(next))));
             }
             if !seen.insert(next) {
-                return Ok((data, ext, true));
+                return Ok((data, ext, Some(Damaged::file(None))));
             }
             ext.push(next);
             b = self.header(next)?;
@@ -501,14 +538,15 @@ impl Ffs {
     }
 
     /// The blocks that are freed with a file's contents, which no directory has any more. A file
-    /// that loops is damaged and can run into another file, so none of its blocks that the volume
-    /// still uses is freed. None is freed if the volume can't all be read.
+    /// that loops, or has a link off the disk, is damaged and can run into another file, so none of
+    /// its blocks that the volume still uses is freed. None is freed if the volume can't all be
+    /// read.
     fn freed_with(&self, h: &[u8]) -> io::Result<Vec<u32>> {
-        let (mut freed, ext, looped) = self.walk_file(h)?;
+        let (mut freed, ext, wrong) = self.walk_file(h)?;
         freed.extend(ext);
-        if looped {
+        if wrong.is_some() {
             match self.used_blocks() {
-                Ok(used) => freed.retain(|b| (self.dev.reserved..self.blocks).contains(b) && !used.contains(b)),
+                Ok(used) => freed.retain(|b| !used.contains(b)),
                 Err(_) => freed.clear(),
             }
         }
@@ -788,6 +826,7 @@ impl Ffs {
     /// directory with hard links passes to the first of them, which it replaces. Returns the
     /// blocks to free.
     fn remove(&self, parent: u32, n: u32, b: &[u8], date: DateStamp) -> io::Result<Vec<u32>> {
+        self.end_loop(parent, self.hash(&self.name(b)))?;
         let link = self.link_to(parent, &self.name(b), n)?;
         self.point(link, self.back(&self.header(n)?, HASH_CHAIN), date)?;
         self.touch(parent, link, date)?;
@@ -800,17 +839,19 @@ impl Ffs {
                 let l = self.back(b, NEXT_LINK);
                 let lb = self.header(l)?;
                 let (to, name) = (self.back(&lb, PARENT), self.name(&lb));
-                let link = self.link_to(to, &name, l)?;
-                self.point(link, self.back(&lb, HASH_CHAIN), date)?;
-                self.touch(to, link, date)?;
                 let mut h = self.header(n)?;
                 self.set_name(&mut h, &name);
                 self.set_back(&mut h, PARENT, to);
-                self.set_back(&mut h, NEXT_LINK, self.back(&self.header(l)?, NEXT_LINK));
+                self.set_back(&mut h, NEXT_LINK, self.back(&lb, NEXT_LINK));
+                // The file is in its new place before the link is out of it.
+                self.end_loop(to, self.hash(&name))?;
                 let (link, next) = self.chain_position(to, &name, n)?;
                 self.set_back(&mut h, HASH_CHAIN, next);
                 self.write_header(n, &mut h)?;
                 self.point(link, n, date)?;
+                self.touch(to, link, date)?;
+                let link = self.link_to(to, &name, l)?;
+                self.point(link, self.back(&self.header(l)?, HASH_CHAIN), date)?;
                 self.touch(to, link, date)?;
                 Ok(vec![l])
             }
@@ -949,6 +990,14 @@ impl Filesystem for Ffs {
         self.entry(&self.header(n)?)
     }
 
+    fn end_loops(&mut self, on: bool) {
+        self.ending = on;
+    }
+
+    fn directory_id(&mut self, dir: &[&str]) -> io::Result<u32> {
+        self.resolve_dir(dir)
+    }
+
     fn list(&mut self, dir: &[&str]) -> io::Result<Vec<Entry>> {
         let at = self.resolve_dir(dir)?;
         let in_it = Damaged::in_directory(dir);
@@ -1060,6 +1109,10 @@ impl Filesystem for Ffs {
     fn create(&mut self, file: &[&str], size: u64, from: &mut dyn Read, attributes: &fs::Attributes) -> io::Result<()> {
         self.check_writable()?;
         let (parent, name, existing) = self.new_entry(file)?;
+        if existing.is_some() {
+            // The new header takes the old one's place, and a loop would lead to the old one.
+            self.end_loop(parent, self.hash(&name))?;
+        }
         let mut old = None;
         // A file with hard links keeps its header block, which they point at.
         let mut kept = None;
@@ -1228,33 +1281,48 @@ impl Filesystem for Ffs {
             _ => None,
         };
         let old_name = self.name(&b);
+        // A loop would still lead to the entry where it was.
+        self.end_loop(old_parent, self.hash(&old_name))?;
         self.bitmap()?;
         let date = DateStamp::now();
         self.change(|fs, committing| {
-            let mut freed = Vec::new();
             if let Some((e, eb)) = &replaced {
                 fs.link_to(new_parent, &name, *e).map_err(Damaged::in_directory(&to[..to.len() - 1]))?;
                 *committing = true;
-                freed = fs.remove(new_parent, *e, eb, date)?;
+                let freed = fs.remove(new_parent, *e, eb, date)?;
+                fs.free(&freed)?;
             }
-            let link = fs.link_to(old_parent, &old_name, n).map_err(Damaged::in_directory(&from[..from.len() - 1]))?;
-            *committing = true;
+            let old = fs.link_to(old_parent, &old_name, n).map_err(Damaged::in_directory(&from[..from.len() - 1]))?;
             // The one it replaces can have been next in its hash chain.
-            fs.point(link, fs.back(&fs.header(n)?, HASH_CHAIN), date)?;
-            fs.touch(old_parent, link, date)?;
             let mut h = fs.header(n)?;
+            let after = fs.back(&h, HASH_CHAIN);
             fs.set_name(&mut h, &name);
             fs.set_back(&mut h, PARENT, new_parent);
-            let (link, next) = fs.chain_position(new_parent, &name, n)?;
-            fs.set_back(&mut h, HASH_CHAIN, next);
-            fs.write_header(n, &mut h)?;
-            fs.point(link, n, date)?;
-            fs.touch(new_parent, link, date)?;
-            if !freed.is_empty() {
-                fs.free(&freed)?;
+            if old_parent == new_parent && fs.hash(&old_name) == fs.hash(&name) {
+                // It stays where it is in its chain.
+                *committing = true;
+                fs.write_header(n, &mut h)?;
+                fs.touch(new_parent, Link::Next(n), date)?;
+            } else {
+                // A header has one link to the next in its chain, so it can't be in two
+                // chains. A copy of it is in the new one while it moves.
+                let (link, next) = fs.chain_position(new_parent, &name, n)?;
+                fs.set_back(&mut h, HASH_CHAIN, next);
+                let copy = fs.allocate(1)?[0];
+                let mut c = h.clone();
+                put(&mut c, 1, copy);
+                fs.write_header(copy, &mut c)?;
+                *committing = true;
                 fs.flush_bitmap()?;
+                fs.point(link, copy, date)?;
+                fs.touch(new_parent, link, date)?;
+                fs.point(old, after, date)?;
+                fs.touch(old_parent, old, date)?;
+                fs.write_header(n, &mut h)?;
+                fs.point(link, n, date)?;
+                fs.free(&[copy])?;
             }
-            Ok(())
+            fs.flush_bitmap()
         })
     }
 

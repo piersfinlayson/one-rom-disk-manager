@@ -180,6 +180,10 @@ act_on          = ACT_ON_AT
 .endif
 .endmacro
 
+; Seconds for the bus
+STOP_LIMIT          = 3
+SUSPEND_LIMIT       = 6         ; the client waits 10 for SUSPEND's response
+
 ; ---------------------------------------------------------------------------
 MODULE_VARIABLES                ; which are 0 at the start
 ; ---------------------------------------------------------------------------
@@ -329,16 +333,18 @@ started:                        ; Drives can be displayed already
 
 ; ---------------------------------------------------------------------------
 ; stop_all, stop_modules
-; Call STOP in every module, or in each with a bit in module_out, and remove it.  They have 3
-; seconds for the bus together.
+; Call STOP in every module, or in each with a bit in module_out, and remove it.  They have STOP_LIMIT
+; for the bus together.  stop_all is for SUSPEND, and its limit is for drv_release too.
 ; Clobber: A, X, Y
 ; ---------------------------------------------------------------------------
 
 stop_all:
     lda #$FF
     sta module_out
+    lda #SUSPEND_LIMIT
+    .byte $2C                   ; bit, which skips the next instruction
 stop_modules:
-    lda #3
+    lda #STOP_LIMIT
     jsr wait_for
     ldy #MODULES - 1
 @module:
@@ -454,10 +460,9 @@ screen_update:
 .ifndef CONFIG_DM_NO_DOS
     ldy #DM_AT_CMD              ; idle_over measures from this
     jsr dm_now
-.else
+.endif
     lda #1
     jsr wait_for
-.endif
     lda #<dm_buf
     sta api_a
 .ifdef CONFIG_DM_DATA
@@ -628,6 +633,11 @@ call_drive:
     lda bit_masks, y
     ora running
     sta running
+    lda call_routine
+.ifndef CONFIG_DM_NO_DOS
+    cmp #DRIVE_TRANSFER         ; run_sectors has started its time
+    beq @call
+.endif
     jsr wait_start
     lda call_routine
     cmp #DRIVE_COMMAND
@@ -1003,9 +1013,11 @@ MODULE_EVENTS
 ; ---------------------------------------------------------------------------
 
 api_listen:
+.ifndef CONFIG_DM_NEVER_BUSY
     jsr plat_busy_kept
+.endif
     jsr bus_listen
-    jmp bus_status
+    jmp answered
 api_send:
     cpx #1                      ; carry set for the last
     jsr bus_send
@@ -1014,8 +1026,16 @@ api_unlisten:
     jsr bus_unlisten
     jmp bus_status
 api_talk:
+.ifndef CONFIG_DM_NEVER_BUSY
     jsr plat_busy_kept
+.endif
     jsr bus_talk
+answered:                       ; the time starts again only when the drive has answered
+    bcs @failed
+    jsr wait_start
+    clc
+    rts
+@failed:
     jmp bus_status
 api_untalk:
     jsr bus_untalk
@@ -1032,17 +1052,16 @@ api_receive:
 @failed:
     jmp bus_status
 
-; plat_busy_kept — plat_busy, and 30 seconds for the bus.  Keeps A and X.  Clobbers Y.
+; plat_busy_kept — plat_busy.  Keeps A and X.  Clobbers Y.
+.ifndef CONFIG_DM_NEVER_BUSY
 plat_busy_kept:
     pha
-.ifndef CONFIG_DM_NEVER_BUSY
     txa
     pha
     PLAT_BUSY
     pla
     tax
-.endif
-    jsr wait_start
     pla
     rts
+.endif
 .endif

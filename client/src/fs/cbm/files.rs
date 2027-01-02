@@ -402,6 +402,8 @@ pub struct Files {
     /// puts them after any bad blocks.
     header: u16,
     directory: u16,
+    /// Set by `end_loops`.
+    ending: bool,
 }
 
 /// `layout` is the disk's.
@@ -415,7 +417,7 @@ pub fn open(dev: Device, format: &'static Format, layout: Layout) -> io::Result<
         let first = dev.read(0, 1)?;
         (header, directory) = (format.header_in(&first).1, format.directory_in(&first).1);
     }
-    Ok(Files { dev, format, layout, heads, below: AtomicBool::new(false), header, directory })
+    Ok(Files { dev, format, layout, heads, below: AtomicBool::new(false), header, directory, ending: false })
 }
 
 impl Files {
@@ -574,19 +576,19 @@ impl Files {
     fn chain_with(&self, start: Place, map: Option<&Map>, each: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<Vec<Place>> {
         match self.walk(start, map, each)? {
             (places, None) => Ok(places),
-            (_, Some(p)) => Err(in_a_loop(p)),
+            (_, Some(p)) => Err(self.block(p).err().unwrap_or_else(|| in_a_loop(p))),
         }
     }
 
-    /// The same, which stops at a loop. Returns the sectors once each, and the one that is linked to
-    /// a second time.
+    /// The same, which stops at a link that can't be followed. Returns the sectors once each, and
+    /// where that link goes: to one of them a second time, or off the disk.
     fn walk(&self, start: Place, map: Option<&Map>, mut each: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<(Vec<Place>, Option<Place>)> {
         let mut places = Vec::new();
         let mut seen = HashSet::new();
         let mut p = start;
         while p.0 != 0 {
             stop::check()?;
-            if !seen.insert(p) {
+            if !seen.insert(p) || self.block(p).is_err() {
                 return Ok((places, Some(p)));
             }
             if let Some(map) = map {
@@ -608,7 +610,17 @@ impl Files {
         let mut data = Vec::new();
         let start = (area.track, self.directory);
         // A directory's last sector is used to its end, whatever its link has.
-        let places = self.chain(start, |_| Ok(()))?;
+        let (places, stop) = self.walk(start, None, |_| Ok(()))?;
+        match stop {
+            None => {}
+            Some(p) if self.ending && self.block(p).is_ok() && self.check_writable().is_ok() => {
+                let last = *places.last().expect("the chain has the sector it comes back to");
+                let mut b = self.read_sector(last)?;
+                (b[0], b[1]) = (0, 0xFF);
+                self.write_sector(last, &b)?;
+            }
+            Some(p) => return Err(self.block(p).err().unwrap_or_else(|| in_a_loop(p))),
+        }
         for sector in places {
             data.extend(self.slots_in(sector)?);
         }
@@ -735,52 +747,57 @@ impl Files {
         delete().map_err(|e| about(first, e))
     }
 
-    /// The sectors a file uses, and whether one of its chains loops. None for a file that wasn't
-    /// closed, whose last sector doesn't have an end. `map` is as for `chain_with`.
-    fn sectors_of(&self, slot: &Slot, map: Option<&Map>) -> io::Result<(Vec<Place>, bool)> {
+    /// The sectors a file uses, and where a link of one of its chains that can't be followed goes.
+    /// None for a file that wasn't closed, whose last sector doesn't have an end. `map` is as for
+    /// `chain_with`.
+    fn sectors_of(&self, slot: &Slot, map: Option<&Map>) -> io::Result<(Vec<Place>, Option<Place>)> {
         let a = slot.attributes();
         if !a.closed {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), None));
         }
         if a.file_type == FileType::Partition {
             let (track, sector) = slot.start();
             let first = self.block((track, sector))?;
             let places: io::Result<_> = (first..first + a.blocks as u32).map(|b| self.place_of(b)).collect();
-            return Ok((places?, false));
+            return Ok((places?, None));
         }
         let mut starts = vec![slot.start()];
         if a.file_type == FileType::Rel || a.geos.is_some() {
             starts.push(place(&slot.entry[SECOND..]));
         }
-        if a.geos.is_some() && slot.entry[STRUCTURE] == 1 {
+        if a.geos.is_some() && slot.entry[STRUCTURE] == 1 && self.block(slot.start()).is_ok() {
             starts.extend(self.records(slot)?);
         }
-        let (mut places, mut looped) = (Vec::new(), false);
+        let (mut places, mut stopped) = (Vec::new(), None);
         for start in starts {
             let (chain, again) = self.walk(start, map, |_| Ok(()))?;
             places.extend(chain);
-            looped |= again.is_some();
+            // A link off the disk is the one that `validate` reports.
+            if again.is_some_and(|p| self.block(p).is_err()) || stopped.is_none() {
+                stopped = again;
+            }
         }
-        Ok((places, looped))
+        Ok((places, stopped))
     }
 
-    /// The sectors that are freed with the files in `slots`, which are in `area`. A file that loops
-    /// is damaged and can run into another file, so none of its sectors that another file or
-    /// directory uses is freed. None of them is freed if another one can't be read.
+    /// The sectors that are freed with the files in `slots`, which are in `area`. A file that
+    /// loops, or has a link off the disk, is damaged and can run into another file, so none of its
+    /// sectors that another file or directory uses is freed. None of them is freed if another one
+    /// can't be read.
     fn freed_with(&self, area: Area, slots: &[Slot]) -> io::Result<Vec<Place>> {
-        let (mut freed, mut looped) = (Vec::new(), Vec::new());
+        let (mut freed, mut doubtful) = (Vec::new(), Vec::new());
         for slot in slots {
-            let (places, loops) = self.sectors_of(slot, None)?;
-            if loops { &mut looped } else { &mut freed }.extend(places);
+            let (places, stopped) = self.sectors_of(slot, None)?;
+            if stopped.is_some() { &mut doubtful } else { &mut freed }.extend(places);
         }
-        if looped.is_empty() {
+        if doubtful.is_empty() {
             return Ok(freed);
         }
         let mut others = Survey::default();
         if self.survey(self.disk(), &[], slots, &mut others).is_ok() {
             let partitions = others.areas.iter().find(|a| a.0 == area).map(|a| &a.1);
-            looped.retain(|p| !others.used.contains(p) && !partitions.is_some_and(|x| x.contains(p)));
-            freed.extend(looped);
+            doubtful.retain(|p| !others.used.contains(p) && !partitions.is_some_and(|x| x.contains(p)));
+            freed.extend(doubtful);
         }
         Ok(freed)
     }
@@ -832,7 +849,10 @@ impl Files {
                 continue;
             }
             let path = [path, &[slot.name()]].concat();
-            let (sectors, _) = self.sectors_of(&slot, map).map_err(|e| (path.clone(), e))?;
+            let (sectors, stopped) = self.sectors_of(&slot, map).map_err(|e| (path.clone(), e))?;
+            if let Some(e) = stopped.and_then(|p| self.block(p).err()) {
+                return Err((path.clone(), e));
+            }
             if a.file_type != FileType::Partition {
                 survey.used.extend(sectors);
                 continue;
@@ -1461,6 +1481,14 @@ impl Filesystem for Files {
             });
         }
         Ok(self.resolve(path)?.1.to_entry())
+    }
+
+    fn end_loops(&mut self, on: bool) {
+        self.ending = on;
+    }
+
+    fn directory_id(&mut self, dir: &[&str]) -> io::Result<u32> {
+        Ok(self.directory(dir)?.track.into())
     }
 
     fn list(&mut self, dir: &[&str]) -> io::Result<Vec<Entry>> {

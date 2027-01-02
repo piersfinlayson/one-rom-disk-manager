@@ -16,7 +16,7 @@ pub fn install() -> Result<(), String> {
 }
 
 /// The same as Ctrl-C.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn request() {
     REQUESTED.store(true, Ordering::SeqCst);
 }

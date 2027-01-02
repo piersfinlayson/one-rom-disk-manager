@@ -64,7 +64,8 @@ A_CHANGED = ANSWER + 5
 A_ID    = ANSWER + 6
 A_PORT  = ANSWER + 8            ; CTRL, for the sensor
 A_STATUS = ANSWER + 9
-RESULTS = $0782                 ; 5 for each sector of the track.  A sector that isn't read has $FF.  120 are sent from 5 before it, and the last 10 aren't used
+RESULTS = $0797                 ; 5 for each sector of the track.  A sector that isn't read has $FF.  120 are sent from 5 before it, and the last 10 are past the end of RAM and aren't
+                                ; used
 JOB_READ = 1
 JOB_WRITE = 2
 JOB_FORMAT = 3
@@ -87,4 +88,4 @@ BUF     = $06B0                 ; a sector's block, 340: the sector, the request
                                 ; the end of RAM and aren't used.  A page ends after a burst of 20, because one that crossed it would lose a cycle for each byte
 CHECK_AT = BUF + 5              ; the check part, in a block of its own
 BLOCK   = 68
-CHECK_FIVES = 40                ; the check part
+CHECK_FIVES = 44                ; the check part

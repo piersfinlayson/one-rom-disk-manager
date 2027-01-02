@@ -2,46 +2,19 @@
 ; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
     .include "module.inc"
 
-.if SYSTEM = VIC20
-VIC     = 1
-PORT_IN  = $911F
-PORT_OUT = $912C
-KEEP     = %00010001
-IDLE_BITS = %11001100
-DATA_OUT = %00100000
-CLK_OUT  = %00000010
-CLK_IN   = %00000001
-DATA_IN  = %00000010
-CONST    = %01111100            ; the bits of PORT_IN that aren't the lines' and can be 1
+.include "../cbm/lines.inc"
+.ifdef VIC
 JOB_AT   = PAGE * $100 + $0800  ; the job's code: jmp to the job, and jmp to what ends the request
 RAM      = PAGE * $100 + $0C00  ; the tables, 16 pages after the module's code
-FREE_LOOPS = 235                ; of 15 cycles, for both lines released: 3.1 ms, and the drive waits for 2.6
-BIT_LOOPS = 6                   ; of 5 cycles, in a bit that is sent by itself
-BYTE_LOOPS = 9
 LEAST    = 3                    ; sectors in a request, for which a drive is loaded
 .define ORDER $20, $80, $10, $40, $02, $08, $01, $04    ; the bits of four samples that are bits 0 to 7 of a byte
 .macro TABLES_IN
 .endmacro
 .macro TABLES_OUT
 .endmacro
-.macro SHIFT
-    asl a
-    asl a
-.endmacro
 .else
-PORT_IN  = $DD00
-PORT_OUT = $DD00
-KEEP     = %00000111
-IDLE_BITS = 0
-DATA_OUT = %00100000
-CLK_OUT  = %00010000
-CLK_IN   = %01000000
-DATA_IN  = %10000000
-JOB_AT   = PAGE * $100 + $1400
+JOB_AT   = PAGE * $100 + $0C00
 RAM      = UNDER * $100         ; under One ROM
-FREE_LOOPS = 210
-BIT_LOOPS = 5
-BYTE_LOOPS = 9
 LEAST    = 4
 .define ORDER $08, $02, $04, $01, $80, $20, $40, $10
 .macro TABLES_IN
@@ -51,10 +24,6 @@ LEAST    = 4
 .macro TABLES_OUT
     lda #%00100111
     sta $01
-.endmacro
-.macro SHIFT
-    lsr a
-    lsr a
 .endmacro
 .endif
 
@@ -123,6 +92,7 @@ SUPPORTED = $40                 ; a 1540 to 1571, and its ROM is one of ours as 
 IS_1571 = $20
 TWO_SIDED = $10                 ; U0>M1 was sent
 LOADED = $08                    ; our program was started, and nothing here has ended it since
+ANOTHERS = $04                  ; and nothing else: another module's program can be in it
 NEW_ROM = $04                   ; a 1570 or 1571
 HAS_PART = $03                  ; the job's part in it, JOB_
 JOB_READ = 1
@@ -156,30 +126,10 @@ P_COUNT
 .enum
 P_READING
 P_WRITING
+P_LOADING                       ; with the loader and the core, in the place of the job's code
 P_COUNT
 .endenum
 .endif
-
-; READY: a routine that waits until the DOS of drive answers, because it doesn't for a second after a reset.  LISTEN does the waiting.  Carry set if the drive is
-; off or hangs
-.macro READY name
-    .local again
-name:
-    lda #3
-    sta Z_LEFT
-again:
-    lda drive
-    ldx #$6F
-    jsr LISTEN
-    bcs :+
-    jmp UNLISTEN
-:   cmp #DRIVE_TIMEOUT          ; it hangs, and the ROM has already waited
-    beq :+
-    dec Z_LEFT
-    bne again
-    sec
-:   rts                         ; carry is set
-.endmacro
 
 ; What each job's code has for itself.  leave is an rts, with carry set
 ; GIVE: the job's part in the drive

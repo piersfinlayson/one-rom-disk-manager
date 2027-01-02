@@ -16,6 +16,7 @@
 # RBCP_HD0_KB and RBCP_HD1_KB are the disks' sizes, each a multiple of 256.
 # RBCP_SEED is the seed for the random data.
 # RBCP_SECONDS is the emulated seconds before the run stops.
+# MAME is the MAME program to run, mame by default.
 #
 # Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
 
@@ -28,6 +29,7 @@ stage="$build/mame-stage"
 disks="$build/disks"
 lua="$here/rbcp_dev_disk.lua"
 
+: "${MAME:=mame}"
 : "${RBCP_TARGET:=256}"
 : "${RBCP_HD1:=0}"
 : "${RBCP_FLOPPY:=1}"
@@ -73,7 +75,7 @@ if [ "$size" != "$bytes" ]; then
     exit 1
 fi
 
-command -v mame >/dev/null || { echo "mame is not installed" >&2; exit 1; }
+command -v "$MAME" >/dev/null || { echo "$MAME is not installed" >&2; exit 1; }
 [ -f "$lua" ] || { echo "no $lua" >&2; exit 1; }
 
 if [ ! -f "$rom_dir/$kbd" ]; then
@@ -158,13 +160,13 @@ fi
 # MAME reports a wrong checksum in every run, because the Disk Manager ROM is in
 # the Kickstart's place.
 log="$build/run.log"
-SDL_VIDEODRIVER=dummy \
-mame "$machine" -bios "$bios" -rompath "$roms" $attach \
+SDL_VIDEODRIVER=dummy TEST_LUA="$lua" \
+"$MAME" "$machine" -bios "$bios" -rompath "$roms" $attach \
      $video -sound none -skip_gameinfo \
      -nothrottle -cfg_directory "$build/mame-cfg" -nvram_directory "$build/mame-nvram" \
      -snapshot_directory "$build" \
-     -autoboot_script "$lua" > "$log" 2>&1 || true
-grep -v "^\[dev\] ENTER_CMD_RESP" "$log" | grep "^\[\|^RESULT" || true
+     -autoboot_script "$here/../../test/boot.lua" > "$log" 2>&1 || true
+grep -v "^\[dev\] ENTER_CMD_RESP" "$log" | grep "^\[\|^RESULT\|^FAIL" || true
 
 # Every sector MAME wrote must be the one the test sent, and every other
 # sector as dd made it.

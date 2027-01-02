@@ -7,12 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
-use std::os::unix::fs::FileExt;
 
-use crate::backend::{Backend, Ended};
+use crate::backend::{Backend, Ended, read_at, write_at};
 use crate::disk::Disk;
 use crate::fs::{DateStamp, Device, Filesystem, Kind};
 use crate::layout::amiga::SECTOR_SIZE;
+use crate::stops::after_each_write;
 use super::rdb::Rdb;
 
 const DATE: DateStamp = DateStamp {
@@ -68,11 +68,11 @@ impl Backend for Unsynced {
     }
 
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.file.read_exact_at(buf, lba * SECTOR_SIZE as u64)
+        read_at(&self.file, buf, lba * SECTOR_SIZE as u64)
     }
 
     fn write(&mut self, lba: u64, buf: &[u8]) -> io::Result<()> {
-        self.file.write_all_at(buf, lba * SECTOR_SIZE as u64)
+        write_at(&self.file, buf, lba * SECTOR_SIZE as u64)
     }
 
     fn ended(&self) -> Arc<Ended> {
@@ -91,7 +91,11 @@ pub(crate) fn unsynced(path: &PathBuf) -> Box<dyn Backend> {
 }
 
 pub(crate) fn open(path: &PathBuf) -> Ffs {
-    let disk = Arc::new(Disk::new(unsynced(path)));
+    open_on(unsynced(path))
+}
+
+fn open_on(backend: Box<dyn Backend>) -> Ffs {
+    let disk = Arc::new(Disk::new(backend));
     let rdb = Rdb::read(&disk).unwrap().unwrap();
     let p = &rdb.partitions[0];
     let dev = Device::new(disk.clone(), p.first_byte(), p.bytes(), p.block_size() as usize, p.reserved);
@@ -500,6 +504,7 @@ fn check_finds_a_wrong_bitmap_bit() {
     check(&path);
 }
 
+#[cfg(all(test, unix))]
 /// Sets the date of an entry on a floppy disk's image as AmigaDOS `SetDate` does.
 pub(crate) fn set_date(path: &PathBuf, name: &[&str], date: DateStamp) {
     let disk = Arc::new(Disk::new(unsynced(path)));
@@ -511,6 +516,7 @@ pub(crate) fn set_date(path: &PathBuf, name: &[&str], date: DateStamp) {
     fs.write_header(n, &mut b).unwrap();
 }
 
+#[cfg(all(test, unix))]
 /// Sets an entry's protection bits as AmigaDOS `Protect` does.
 pub(crate) fn protect(path: &PathBuf, entry: &[&str], bits: u32) {
     let fs = open(path);
@@ -522,7 +528,7 @@ pub(crate) fn protect(path: &PathBuf, entry: &[&str], bits: u32) {
 
 /// Adds a link of `kind` called `name` to the root, as `or-dm` can't make one. A hard
 /// link is to `to`, and a soft link has `to` in it.
-fn link(fs: &mut Ffs, name: &str, kind: i32, to: &str) {
+pub(crate) fn link(fs: &mut Ffs, name: &str, kind: i32, to: &str) {
     let n = fs.allocate(1).unwrap()[0];
     let target = (kind != ST_SOFTLINK).then(|| fs.resolve(&[to]).unwrap().1);
     let mut b = fs.new_header(n, fs.root, name.as_bytes(), kind, &Attributes::new(DATE));
@@ -616,6 +622,39 @@ fn soft_links_are_followed_on_the_volume() {
     assert_eq!(read(&mut fs, "d/f"), b"f");
 }
 
+/// Makes the directory `path` contain itself, under its own name.
+pub(crate) fn contain(fs: &mut Ffs, path: &[&str]) {
+    let (_, n) = fs.resolve(path).unwrap();
+    let mut b = fs.header(n).unwrap();
+    let slot = fs.slot_long(fs.hash(path.last().unwrap().as_bytes()));
+    put(&mut b, slot, n);
+    fs.write_header(n, &mut b).unwrap();
+}
+
+/// Links the header of `last` to that of `first` in their hash chain.
+pub(crate) fn loop_chain(fs: &mut Ffs, last: &[&str], first: &[&str]) {
+    let ((_, n), (_, to)) = (fs.resolve(last).unwrap(), fs.resolve(first).unwrap());
+    let mut b = fs.header(n).unwrap();
+    fs.set_back(&mut b, HASH_CHAIN, to);
+    fs.write_header(n, &mut b).unwrap();
+}
+
+/// Makes the file `bad` have a block that isn't on the disk and a block of `good`'s, or an
+/// extension block that isn't on the disk.
+pub(crate) fn link_off_the_disk(fs: &mut Ffs, bad: &str, good: &str, extension: bool) {
+    let ((_, n), (_, other)) = (fs.resolve(&[bad]).unwrap(), fs.resolve(&[good]).unwrap());
+    let first = get(&fs.header(other).unwrap(), fs.at(51));
+    let mut b = fs.header(n).unwrap();
+    match extension {
+        true => fs.set_back(&mut b, EXTENSION, 0x00FF_FFFF),
+        false => {
+            put(&mut b, fs.at(51) - 1, 0x00FF_FFFF);
+            put(&mut b, fs.at(51) - 2, first);
+        }
+    }
+    fs.write_header(n, &mut b).unwrap();
+}
+
 /// Puts the number of the block after a file's header in `name`'s first extension block.
 fn extend(fs: &mut Ffs, name: &str, to: u32) {
     let (_, n) = fs.resolve(&[name]).unwrap();
@@ -686,4 +725,173 @@ fn replaces_files_that_loop() {
         }
         assert_eq!(fs.free_blocks().unwrap(), empty);
     });
+}
+
+/// Names that share a hash slot, so that their headers are in one chain.
+pub(crate) fn colliding(intl: bool, count: usize) -> Vec<String> {
+    (0..).map(|i| format!("entry{i:03}")).filter(|n| hash(n.as_bytes(), intl) == 5).take(count).collect()
+}
+
+fn try_read(fs: &mut Ffs, path: &str) -> Option<Vec<u8>> {
+    let p: Vec<&str> = path.split('/').collect();
+    let mut out = Vec::new();
+    fs.read(&p, &mut out).ok().map(|()| out)
+}
+
+/// Runs `change` on the volume, stopping after each write. Every file of `keeps` is at its
+/// path at every stop, and each set of `moves` is at one of its paths.
+fn stops(path: &PathBuf, change: impl FnOnce(&mut Ffs), keeps: &[(&str, Vec<u8>)], moves: &[(&[&str], Vec<u8>)], case: &str) {
+    after_each_write(path, || unsynced(path), |b| change(&mut open_on(b)), |done| {
+        let mut fs = open(path);
+        for (name, data) in keeps {
+            assert!(try_read(&mut fs, name).as_ref() == Some(data), "{case}: {name} lost after {done} writes");
+        }
+        for (names, data) in moves {
+            let found = names.iter().any(|n| try_read(&mut fs, n).as_ref() == Some(data));
+            assert!(found, "{case}: none of {names:?} after {done} writes");
+        }
+    });
+}
+
+/// A cut, or a failed write, during `rename` leaves the file in a directory. The file is
+/// the first, the middle or the last of its chain, and so is where it goes.
+#[test]
+fn a_rename_that_stops_loses_no_file() {
+    each_type("stop-rename", |path, _, intl| {
+        let names = colliding(intl, 7);
+        let mut fs = open(&path);
+        fs.mkdir(&["A"], &dated()).unwrap();
+        fs.mkdir(&["B"], &dated()).unwrap();
+        let mut files = BTreeMap::new();
+        for i in 0..3 {
+            for (dir, n) in [("A", i), ("B", i + 3)] {
+                let name = format!("{dir}/{}", names[n]);
+                files.insert(name.clone(), bytes(1000, n as u32 + 10 * i as u32));
+                create(&mut fs, &name, &files[&name]);
+            }
+        }
+        let blank = std::fs::read(&path).unwrap();
+        let upper = format!("A/{}", names[1].to_uppercase());
+        for n in 0..3 {
+            let from = format!("A/{}", names[n]);
+            let tos = [
+                format!("B/{}", names[6]),
+                format!("B/{}", names[n]),
+                format!("B/{}", names[4]),
+                "B/other".to_string(),
+                "A/other".to_string(),
+                "other".to_string(),
+                upper.clone(),
+            ];
+            for to in &tos {
+                if to == &upper && n != 1 {
+                    continue;
+                }
+                std::fs::write(&path, &blank).unwrap();
+                let mut keeps = files.clone();
+                let data = keeps.remove(&from).unwrap();
+                keeps.remove(to);
+                let keeps: Vec<(&str, Vec<u8>)> = keeps.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+                let rename = |fs: &mut Ffs| {
+                    let (f, t): (Vec<&str>, Vec<&str>) = (from.split('/').collect(), to.split('/').collect());
+                    fs.rename(&f, &t).unwrap();
+                };
+                stops(&path, rename, &keeps, &[(&[&from, to], data.clone())], &format!("{from} to {to}"));
+                let mut want: BTreeMap<String, Vec<u8>> = keeps.iter().map(|(n, d)| (n.to_string(), d.clone())).collect();
+                want.insert(to.clone(), data);
+                assert_eq!(check(&path), want, "{from} to {to}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_directory_move_that_stops_loses_no_file() {
+    each_type("stop-dir", |path, _, intl| {
+        let names = colliding(intl, 3);
+        let mut fs = open(&path);
+        fs.mkdir(&["A"], &dated()).unwrap();
+        fs.mkdir(&["B"], &dated()).unwrap();
+        for dir in [format!("A/{}", names[0]), format!("B/{}", names[1]), format!("A/{}", names[2])] {
+            fs.mkdir(&dir.split('/').collect::<Vec<_>>(), &dated()).unwrap();
+        }
+        let inside = format!("A/{}/f", names[0]);
+        create(&mut fs, &inside, b"inside");
+        let moved = format!("B/{}/f", names[0]);
+        let rename = |fs: &mut Ffs| fs.rename(&["A", &names[0]], &["B", &names[0]]).unwrap();
+        stops(&path, rename, &[], &[(&[&inside, &moved], b"inside".to_vec())], "directory");
+        check(&path);
+    });
+}
+
+/// A file with hard links passes to one of them when it is deleted or replaced, and is
+/// still there if that stops.
+#[test]
+fn a_takeover_by_a_hard_link_that_stops_loses_no_file() {
+    each_type("stop-takeover", |path, _, intl| {
+        let names = colliding(intl, 5);
+        let mut fs = open(&path);
+        fs.mkdir(&["D"], &dated()).unwrap();
+        create(&mut fs, &names[0], b"first");
+        create(&mut fs, &names[1], b"linked");
+        create(&mut fs, &names[2], b"new");
+        link(&mut fs, &names[3], ST_LINKFILE, &names[1]);
+        create(&mut fs, &names[4], b"last");
+        link(&mut fs, "away", ST_LINKFILE, &names[1]);
+        let blank = std::fs::read(&path).unwrap();
+        let [first, linked, new, near, last] = &names[..] else { unreachable!() };
+        let keeps = [(first.as_str(), b"first".to_vec()), (last.as_str(), b"last".to_vec())];
+        let data: [(&[&str], Vec<u8>); 1] = [(&[linked, near, "away"], b"linked".to_vec())];
+        // `away` is the newest link, so it takes over first, then the one in the chain.
+        for (n, steps) in [(0, 1), (1, 2)] {
+            std::fs::write(&path, &blank).unwrap();
+            if n == 1 {
+                open(&path).delete(&["away"]).unwrap();
+            }
+            let delete = |fs: &mut Ffs| fs.delete(&[linked]).unwrap();
+            let moves: [(&[&str], Vec<u8>); 2] = [data[0].clone(), (&[new.as_str()], b"new".to_vec())];
+            stops(&path, delete, &keeps, &moves, &format!("rm {steps}"));
+            check_links(&path);
+            std::fs::write(&path, &blank).unwrap();
+            let replace = |fs: &mut Ffs| fs.rename(&[new], &[linked]).unwrap();
+            let moves: [(&[&str], Vec<u8>); 2] = [data[0].clone(), (&[new.as_str(), linked.as_str()], b"new".to_vec())];
+            stops(&path, replace, &keeps, &moves, &format!("mv {steps}"));
+            check_links(&path);
+        }
+    });
+}
+
+/// `check` doesn't decode links, so each chain is read through the code under test.
+fn check_links(path: &PathBuf) {
+    let mut fs = open(path);
+    for e in fs.list(&[]).unwrap() {
+        if e.kind != Kind::Dir {
+            assert!(try_read(&mut fs, &e.name).is_some(), "{}", e.name);
+        }
+    }
+}
+
+/// A move to another chain needs a block for the moment it takes. Replacing a file frees one.
+#[test]
+fn rename_on_a_full_volume() {
+    let path = image("full-rename.hdf", 1, 3);
+    let mut fs = open(&path);
+    fs.mkdir(&["D"], &dated()).unwrap();
+    create(&mut fs, "a", b"a");
+    create(&mut fs, "b", b"b");
+    let free = fs.free_blocks().unwrap();
+    let needs = |n: u64| 1 + n + n.saturating_sub(72).div_ceil(72);
+    let n = (0..free).rev().find(|&n| needs(n) <= free).unwrap();
+    fs.create(&["big"], n * 512, &mut io::repeat(1), &dated()).unwrap();
+    for i in 0..fs.free_blocks().unwrap() {
+        create(&mut fs, &format!("fill{i}"), b"");
+    }
+    assert_eq!(fs.free_blocks().unwrap(), 0);
+    let before = check(&path);
+    let e = fs.rename(&["a"], &["D", "a"]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(check(&path), before);
+    fs.rename(&["a"], &["b"]).unwrap();
+    assert_eq!(read(&mut fs, "b"), b"a");
+    check(&path);
 }

@@ -688,6 +688,9 @@ read_record:
     sty mz_slot
     jsr crc32_start
 @page:
+.ifndef CONFIG_DM_NO_DOS
+    KEY_LOOK                    ; a part takes longer than a key is pressed for
+.endif
     lda #0                      ; 256 bytes
     jsr slot_arguments
     SLOT_COMMAND RBCP_CMD_SLOT_PEEK, RBCP_GRP_READ, rbcp_cmd_slot_peek

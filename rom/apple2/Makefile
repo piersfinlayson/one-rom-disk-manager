@@ -42,14 +42,10 @@ RBCP_SRCS = $(RBCP_6502)/rbcp/rbcp_core.s $(filter-out $(addprefix %/,get_pipe_c
 
 objects   = $(patsubst %.s,$(BUILD)/obj/%.o,$(notdir $(1)))
 
-MODULE_DEPS = src/module_drives.s $(addprefix ../6502/,dm_defs.s vars.s dm_caps.s dm_hello.s \
-            dm_module_defs.s dm_module_load.s dm_module_info.s dm_request.s dm_elapsed.s dm_progress_send.s dm_other_slot.s dm_suspend_check.s dm_suspend_defs.s)
+# Prerequisites of every object.  ca65 writes the files that a source includes to a .d beside the object.
+DEPS      = Makefile $(BUILD)/screens.inc $(BUILD)/rbcp_source
 
-DEPS      = apple2e/rbcp_config.s apple2e/dm_config.s apple2e/a2_config.s src/plat_defs.s src/drv_defs.s \
-            src/screen_defs.s $(BUILD)/screens.inc \
-            $(MODULE_DEPS) ../6502/unpack.s ../6502/rbcp/rbcp_segment.s $(BUILD)/rbcp_source
-
-.PHONY: all FORCE
+.PHONY: all clean FORCE
 
 # An image that doesn't fit isn't left behind.
 .DELETE_ON_ERROR:
@@ -75,7 +71,7 @@ $(BUILD)/src/dm_display.s: ../cbm-8bit/dm_display.s
 define OBJECT_RULE
 
 $(call objects,$(1)): $(1) $(DEPS)
-	$(AS) --cpu 6502 $(INCLUDES) $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 $(INCLUDES) $$< -o $$@
 
 endef
 
@@ -98,7 +94,7 @@ $(BUILD)/dm_packed.bin: $(BUILD)/apple2e_dm_image2.bin
 	python3 -B ../6502/tools/pack.py $@ $(BUILD)/dm_main.bin
 
 $(BUILD)/obj/boot.o: src/boot.s $(BUILD)/dm_packed.bin $(DEPS)
-	$(AS) --cpu 6502 $(INCLUDES) --bin-include-dir $(BUILD) $< -o $@
+	$(AS) --create-dep $(@:.o=.d) --cpu 6502 $(INCLUDES) --bin-include-dir $(BUILD) $< -o $@
 
 $(BUILD)/apple2e_dm_image1.bin: $(BUILD)/obj/boot.o apple2e/dm_image1.cfg
 	$(LD) -C apple2e/dm_image1.cfg $< -o $@ -m $(BUILD)/map_rom.txt
@@ -117,14 +113,12 @@ C_SRCS    = $(SRCS) src/own.s
 
 c_objects = $(patsubst %.s,$(C)/obj/%.o,$(notdir $(1)))
 
-C_DEPS    = $(wildcard combined/*.s) $(filter-out apple2e/%,$(DEPS))
-
 # $(1) is a source file.
 define C_RULE
 
-$(call c_objects,$(1)): $(1) $(C_DEPS)
+$(call c_objects,$(1)): $(1) $(DEPS)
 	@mkdir -p $(C)/obj
-	$(AS) --cpu 6502 $(C_INCLUDES) $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 $(C_INCLUDES) $$< -o $$@
 
 endef
 
@@ -143,8 +137,8 @@ $(C)/image2.bin: $(C)/dm_ram.bin $(TOOLS) tools/trim.py
 $(C)/dm_packed.bin: $(C)/image2.bin
 	python3 -B ../6502/tools/pack.py $@ $(C)/dm_main.bin
 
-$(C)/obj/boot.o: src/boot.s $(C)/dm_packed.bin $(C_DEPS)
-	$(AS) --cpu 6502 $(C_INCLUDES) --bin-include-dir $(C) $< -o $@
+$(C)/obj/boot.o: src/boot.s $(C)/dm_packed.bin $(DEPS)
+	$(AS) --create-dep $(@:.o=.d) --cpu 6502 $(C_INCLUDES) --bin-include-dir $(C) $< -o $@
 
 $(C)/image1.bin: $(C)/obj/boot.o apple2e/dm_image1.cfg
 	$(LD) -C apple2e/dm_image1.cfg $< -o $@ -m $(C)/map_rom.txt
@@ -175,9 +169,7 @@ II_RBCP   = $(RBCP_6502)/rbcp/rbcp_core.s $(RBCP_6502)/rbcp/cmd/enter_cmd_resp.s
 
 ii_objects = $(patsubst %.s,$(II)/%.o,$(notdir $(1)))
 
-II_DEPS   = $(wildcard apple2/*.s) src/plat_defs.s src/drv_defs.s src/screen_defs.s $(BUILD)/screens.inc \
-            $(MODULE_DEPS) ../6502/unpack.s $(S)/rbcp_segment.s \
-            $(BUILD)/rbcp_source
+II_DEPS   = $(DEPS) $(S)/rbcp_segment.s
 
 # These copies are made by what is in this file, so each depends on it.
 #
@@ -218,7 +210,7 @@ $(S)/rbcp_recover.s: $(RBCP_6502)/common/rbcp_recover.s Makefile
 define II_RULE
 
 $(call ii_objects,$(1)): $(1) $(II_DEPS)
-	$(AS) --cpu 6502 $(II_INCLUDES) $$< -o $$@
+	$(AS) --create-dep $$(@:.o=.d) --cpu 6502 $(II_INCLUDES) $$< -o $$@
 
 endef
 
@@ -242,9 +234,14 @@ $(II)/dm_packed.bin: $(II)/dm_main.bin
 	python3 -B ../6502/tools/pack.py $@ $<
 
 $(II)/boot.o: src/ii/boot.s $(II)/dm_packed.bin $(II_DEPS)
-	$(AS) --cpu 6502 -I $(II) $(II_INCLUDES) --bin-include-dir $(II) $< -o $@
+	$(AS) --create-dep $(@:.o=.d) --cpu 6502 -I $(II) $(II_INCLUDES) --bin-include-dir $(II) $< -o $@
 
 $(BUILD)/apple2_dm_image1.bin: $(II)/boot.o apple2/dm_image1.cfg
 	$(LD) -C apple2/dm_image1.cfg $< -o $@ -m $(II)/map_rom.txt
 	@echo "Output: $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 	@python3 -B tools/images.py free $(II)/map_rom.txt $(II)/map.txt $(II)/dm_main.bin $(II_OTHERS)
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

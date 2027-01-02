@@ -214,11 +214,11 @@ impl Rom for Mock {
 }
 
 fn wanted(job: Job) -> Wanted<'static> {
-    Wanted { system: "c64", shares_ram: false, job, model: "73,CBM DOS V2.6 1541,00,00", drive: "8", command: "read-disk" }
+    Wanted { system: "c64", shares_ram: false, job, models: &["73,CBM DOS V2.6 1541,00,00"], drive: "8", command: "read-disk" }
 }
 
 fn row(name: &'static str, uses: Use, required: bool) -> Row {
-    Row { name, uses, required }
+    Row { name, uses, required, requests: 0 }
 }
 
 const DRIVE: Use = Use::Models(&["1541"]);
@@ -269,7 +269,7 @@ fn variables_are_after_the_code_at_every_page() {
                     area(AREA_ZERO_PAGE, 0x40, 0x40),
                 ],
             };
-            let at = place(&info, &list, &file, true).unwrap();
+            let at = place(&info, &list, &file, true, false).unwrap();
             assert_eq!(at.page as u16, page);
             assert_eq!(at.variables as usize, page as usize * 256 + file.code_len, "{name} on {system} at page {page:#04x}");
             assert!(file.code_len + file.variables as usize <= file.ram_pages as usize * 256, "{name} on {system}");
@@ -453,7 +453,7 @@ fn unused_module_that_takes_ram_from_requests() {
     let files: &[(&str, &str, &[u8])] = &[("screen", "c64", &screen), ("other", "c64", &other)];
     let mut rom = Mock::c64();
     go(&mut rom, &[row("other", DRIVE, false)], files, Job::Read).unwrap();
-    let w = Wanted { shares_ram: true, model: "73,CBM DOS V10 1581,00,00", ..wanted(Job::Read) };
+    let w = Wanted { shares_ram: true, models: &["73,CBM DOS V10 1581,00,00"], ..wanted(Job::Read) };
     load_from(&mut rom, &w, &[row("screen", Use::Screen, false), row("other", DRIVE, false)], files).unwrap();
     assert_eq!(rom.numbers(), [4]);
 }
@@ -469,6 +469,48 @@ fn one_rom_restarted() {
     rom.sent.clear();
     go(&mut rom, &table, files, Job::Read).unwrap();
     assert!(rom.sent.contains(&MODULE_WRITE) && !rom.sent.contains(&MODULE_START));
+}
+
+#[test]
+fn a_1581_has_a_side_in_a_request() {
+    let w = Wanted { system: "vic20", shares_ram: true, models: &["73,COPYRIGHT CBM DOS V10 1581,00,00"], ..wanted(Job::Read) };
+    // The pages with an 8 KB and a 16 KB expansion, and where the map is.
+    for (pages, kind) in [(31, AREA_WINDOW), (63, AREA_RAM)] {
+        for before in [false, true] {
+            let mut rom = Mock::vic20();
+            rom.group_minor = 1;
+            rom.areas.push((AREA_RAM, 0x2400, pages << 8));
+            if before {
+                load_from(&mut rom, &Wanted { models: &[], ..w }, MODULES, FILES).unwrap();
+                assert_eq!(rom.loaded[0].2[AREAS_AT], AREA_RAM);
+            }
+            load_from(&mut rom, &w, MODULES, FILES).unwrap();
+            assert_eq!(rom.numbers(), [2, 0xFF02], "{pages} {before}");
+            let map = rom.loaded.iter().find(|m| m.2[3] == 0xFF).unwrap();
+            assert!(map.2[AREAS_AT..].chunks(3).any(|a| a[0] == kind), "{pages} {before}");
+        }
+    }
+}
+
+#[test]
+fn both_commodore_drives_in_a_command() {
+    let models: &[&str] = &["73,CBM DOS V2.6 1541,00,00", "73,COPYRIGHT CBM DOS V10 1581,00,00"];
+    // A C64 has room for both modules and the map. A VIC-20 with an 8 KB expansion has room for one drive's.
+    let mut c64 = Mock::c64();
+    c64.areas.push((AREA_UNDER, 0xA000, 0x1000));
+    let mut vic20 = Mock::vic20();
+    vic20.areas.push((AREA_RAM, 0x2400, 31 << 8));
+    for (mut rom, system, numbers) in [(c64, "c64", vec![1, 2, 0xFF02]), (vic20, "vic20", vec![1, 0xFF02])] {
+        rom.group_minor = 1;
+        for first in models {
+            rom.loaded.clear();
+            for models in [&[*first][..], models] {
+                let w = Wanted { system, shares_ram: system == "vic20", models, ..wanted(Job::Copy) };
+                load_from(&mut rom, &w, MODULES, FILES).unwrap();
+            }
+            assert_eq!(rom.numbers(), numbers, "{system} {first}");
+        }
+    }
 }
 
 #[test]
